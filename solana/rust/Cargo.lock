@@ -8627,7 +8627,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 [[package]]
 name = "swig"
 version = "3.0.0"
-source = "git+https://github.com/anagrambuild/swig-wallet.git?rev=60ce03dc31f12f0e36c67503b6dec1e5a261e166#60ce03dc31f12f0e36c67503b6dec1e5a261e166"
+source = "git+https://github.com/anagrambuild/swig-wallet.git?rev=fef366e8d733631e64cdfd71fbb2ef456cd8109e#fef366e8d733631e64cdfd71fbb2ef456cd8109e"
 dependencies = [
  "anyhow",
  "bs58",
@@ -8652,7 +8652,7 @@ dependencies = [
 [[package]]
 name = "swig-assertions"
 version = "3.0.0"
-source = "git+https://github.com/anagrambuild/swig-wallet.git?rev=60ce03dc31f12f0e36c67503b6dec1e5a261e166#60ce03dc31f12f0e36c67503b6dec1e5a261e166"
+source = "git+https://github.com/anagrambuild/swig-wallet.git?rev=fef366e8d733631e64cdfd71fbb2ef456cd8109e#fef366e8d733631e64cdfd71fbb2ef456cd8109e"
 dependencies = [
  "pinocchio 0.9.0",
  "pinocchio-pubkey 0.3.0",
@@ -8663,7 +8663,7 @@ dependencies = [
 [[package]]
 name = "swig-compact-instructions"
 version = "3.0.0"
-source = "git+https://github.com/anagrambuild/swig-wallet.git?rev=60ce03dc31f12f0e36c67503b6dec1e5a261e166#60ce03dc31f12f0e36c67503b6dec1e5a261e166"
+source = "git+https://github.com/anagrambuild/swig-wallet.git?rev=fef366e8d733631e64cdfd71fbb2ef456cd8109e#fef366e8d733631e64cdfd71fbb2ef456cd8109e"
 dependencies = [
  "bs58",
  "pinocchio 0.9.0",
@@ -8674,7 +8674,7 @@ dependencies = [
 [[package]]
 name = "swig-interface"
 version = "3.0.0"
-source = "git+https://github.com/anagrambuild/swig-wallet.git?rev=60ce03dc31f12f0e36c67503b6dec1e5a261e166#60ce03dc31f12f0e36c67503b6dec1e5a261e166"
+source = "git+https://github.com/anagrambuild/swig-wallet.git?rev=fef366e8d733631e64cdfd71fbb2ef456cd8109e#fef366e8d733631e64cdfd71fbb2ef456cd8109e"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -8690,7 +8690,7 @@ dependencies = [
 [[package]]
 name = "swig-no-padding"
 version = "3.0.0"
-source = "git+https://github.com/anagrambuild/swig-wallet.git?rev=60ce03dc31f12f0e36c67503b6dec1e5a261e166#60ce03dc31f12f0e36c67503b6dec1e5a261e166"
+source = "git+https://github.com/anagrambuild/swig-wallet.git?rev=fef366e8d733631e64cdfd71fbb2ef456cd8109e#fef366e8d733631e64cdfd71fbb2ef456cd8109e"
 dependencies = [
  "proc-macro2 1.0.106",
  "quote 1.0.45",
@@ -8755,7 +8755,7 @@ dependencies = [
 [[package]]
 name = "swig-state"
 version = "3.0.0"
-source = "git+https://github.com/anagrambuild/swig-wallet.git?rev=60ce03dc31f12f0e36c67503b6dec1e5a261e166#60ce03dc31f12f0e36c67503b6dec1e5a261e166"
+source = "git+https://github.com/anagrambuild/swig-wallet.git?rev=fef366e8d733631e64cdfd71fbb2ef456cd8109e#fef366e8d733631e64cdfd71fbb2ef456cd8109e"
 dependencies = [
  "libsecp256k1",
  "murmur3",
