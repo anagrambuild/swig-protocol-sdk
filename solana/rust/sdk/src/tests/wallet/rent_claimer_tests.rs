@@ -103,3 +103,67 @@ fn resizing_routes_refunds_to_the_configured_claimer_through_wallet() {
         before.lamports - rent.minimum_balance(before.data.len())
     );
 }
+
+#[test_log::test]
+fn should_resume_late_rent_claimer_setup_through_wallet() {
+    let (litesvm, main_authority) = setup_test_environment();
+    let creator = Keypair::new();
+    let mut wallet = SwigWallet::new(
+        [82; 32],
+        Box::new(Ed25519ClientRole::new(main_authority.pubkey())),
+        &main_authority,
+        "http://localhost:8899".to_string(),
+        Some(&main_authority),
+        litesvm,
+    )
+    .unwrap();
+    wallet
+        .add_authority(
+            AuthorityType::Ed25519,
+            creator.pubkey().as_ref(),
+            vec![Permission::All, Permission::SubAccountV2Create],
+        )
+        .unwrap();
+    wallet
+        .switch_authority(
+            1,
+            Box::new(Ed25519ClientRole::new(creator.pubkey())),
+            Some(&creator),
+        )
+        .unwrap();
+    for _ in 0..17 {
+        wallet.create_sub_account_v2().unwrap();
+    }
+    let (claimer, _) = Pubkey::find_program_address(&[b"external-rent"], &Pubkey::new_unique());
+    assert!(wallet.get_rent_claimer_validation().unwrap().is_none());
+    let error = wallet.set_rent_claimer(claimer).unwrap_err();
+    assert!(
+        error.to_string().contains(&format!(
+            "custom program error: {:#x}",
+            swig_interface::swig::error::SwigError::RentClaimerValidationIncomplete as u32
+        )),
+        "{error}"
+    );
+    wallet.validate_rent_claimer(claimer).unwrap();
+    let progress = wallet.get_rent_claimer_validation().unwrap().unwrap();
+    assert_eq!(progress.recipient, claimer.to_bytes());
+    assert_eq!(progress.next_sub_account_id, 16);
+    wallet.litesvm().expire_blockhash();
+    wallet.validate_rent_claimer(claimer).unwrap();
+    assert_eq!(
+        wallet
+            .get_rent_claimer_validation()
+            .unwrap()
+            .unwrap()
+            .next_sub_account_id,
+        17
+    );
+    wallet.set_rent_claimer(claimer).unwrap();
+    assert!(wallet.get_rent_claimer_validation().unwrap().is_none());
+    let swig = wallet.get_swig_account().unwrap();
+    let account = wallet.litesvm().get_account(&swig).unwrap();
+    assert_eq!(
+        rent_claimer::read_strict(Swig::split_parts(&account.data).unwrap().tail).unwrap(),
+        Some(&claimer.to_bytes())
+    );
+}
