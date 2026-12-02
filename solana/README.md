@@ -3,9 +3,9 @@
 [Swig developer portal](https://build.onswig.com) · [Source revisions](source.json)
 
 These packages build transactions and decode accounts for the Swig Solana program.
-They are source copies from [`swig-ts`](https://github.com/anagrambuild/swig-ts)
-and [`swig-wallet`](https://github.com/anagrambuild/swig-wallet). The exact
-revisions and path mappings are in [`source.json`](source.json).
+They were originally imported from [`swig-ts`](https://github.com/anagrambuild/swig-ts)
+and [`swig-wallet`](https://github.com/anagrambuild/swig-wallet). Historical import
+revisions and current protocol dependency pins are in [`source.json`](source.json).
 
 | Directory | Packages | Purpose |
 | --- | --- | --- |
@@ -13,12 +13,13 @@ revisions and path mappings are in [`source.json`](source.json).
 | [`rust/`](rust/) | `swig-sdk` | Rust wallet API and instruction builders |
 
 `swig-sdk` is owned and published by this repository. Its `swig-interface` and
-`swig-state` dependencies are owned by `swig-wallet`.
+`swig-state` dependencies are owned by `swig-wallet`. Make Rust SDK fixes and
+regression tests in `rust/sdk/`; wallet repositories consume a pinned SDK revision.
 
 ### Rust authorization-lock draft
 
-This branch ports the SDK from wallet PR #240 (`24d2969`) and pins the canonical
-protocol dependencies to wallet PR #226 (`4628591`). It adds lock permissions,
+The Rust SDK includes the authorization-lock API originally introduced by
+wallet PR #240. It adds lock permissions,
 SOL/token helpers, state reads, and builders for Ed25519, secp256k1, secp256r1,
 sessions, and ProgramExec. The holder's spending captures its own holds; other
 roles cannot spend their reserved balance. Fully captured and expired records
@@ -29,12 +30,11 @@ this branch through Git or a local path for review. A registry release needs
 matching protocol dependency releases and a major SDK version bump first:
 adding a variant to the public `Permission` enum affects exhaustive matches.
 
-CI and `source.json` remain unchanged for this draft. Their Rust fixture pin
-still points to the earlier protocol revision, so the existing Rust compatibility
-and candidate-package checks do not validate this port. Build local fixtures
-from `4628591963a1f6d9196bae67b25fba6c4a9fb0ab` to exercise its tests; record the
-fixture revision with any result. Wallet #240's CLI commands remain in
-`swig-wallet`; this port does not replace those changes.
+The Rust manifest and `source.json` pin shared crates and test fixtures to
+`60ce03dc31f12f0e36c67503b6dec1e5a261e166` from
+[wallet PR #250](https://github.com/anagrambuild/swig-wallet/pull/250).
+CI builds that revision for Rust compatibility and candidate-package checks.
+CLI commands remain in `swig-wallet` and consume this SDK.
 
 ## Build and check
 
@@ -63,6 +63,7 @@ installed and a local `swig-wallet` checkout:
 
 ```bash
 python3 solana/scripts/build-test-programs.py --program-repo /path/to/swig-wallet
+python3 solana/scripts/build-test-programs.py --program-repo /path/to/swig-wallet --rust-only
 cd solana/typescript && bun run test
 cd ../rust && cargo test --workspace --locked --features rust_sdk_test
 ```
