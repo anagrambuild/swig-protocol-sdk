@@ -189,7 +189,8 @@ pub trait ClientRole {
     /// `asset_account` (the swig wallet address for native SOL, or a token
     /// account it owns) until `expiry_slot`.
     ///
-    /// Defaults to unsupported; authority types that support locks override this.
+    /// Defaults to unsupported; authority types that support locks override
+    /// this.
     #[allow(clippy::too_many_arguments)]
     fn add_authorization_lock_instruction(
         &self,
@@ -211,7 +212,8 @@ pub trait ClientRole {
     /// Creates a remove-authorization-lock instruction. Pass the wallet's rent
     /// claimer when one is configured.
     ///
-    /// Defaults to unsupported; authority types that support locks override this.
+    /// Defaults to unsupported; authority types that support locks override
+    /// this.
     #[allow(clippy::too_many_arguments)] // Mirrors the canonical instruction accounts and replay inputs.
     fn remove_authorization_lock_instruction(
         &self,
@@ -324,6 +326,11 @@ pub trait ClientRole {
 
     /// Returns the authority bytes for creating the Swig account
     fn authority_bytes(&self) -> Result<Vec<u8>, SwigError>;
+
+    /// Returns the public identity used to locate an existing role.
+    fn lookup_identity(&self) -> Result<Vec<u8>, SwigError> {
+        self.authority_bytes()
+    }
 
     /// Returns the odometer for the current authority if it is a Secp256k1
     /// authority
@@ -902,7 +909,10 @@ impl ClientRole for Secp256k1ClientRole {
             role_id,
             AuthorityConfig {
                 authority_type: new_authority_type,
-                authority: &new_authority[1..],
+                authority: match (new_authority_type, new_authority) {
+                    (AuthorityType::Secp256k1, [4, key @ ..]) if key.len() == 64 => key,
+                    _ => new_authority,
+                },
             },
             actions,
         )?;
@@ -1451,9 +1461,10 @@ impl ClientRole for Secp256k1ClientRole {
     ) -> Result<Vec<Instruction>, SwigError> {
         let mut signed_instructions = Vec::new();
         let current_slot = current_slot.ok_or(SwigError::SlotRequired)?;
-        let new_odometer = self.odometer.wrapping_add(1);
+        let mut new_odometer = self.odometer;
 
         for instruction in instructions {
+            new_odometer = new_odometer.wrapping_add(1);
             let swig_signed_instruction = SignV2Instruction::new_secp256k1_with_signers(
                 swig_account,
                 swig_wallet_address,
@@ -2065,9 +2076,10 @@ impl ClientRole for Secp256r1ClientRole {
     ) -> Result<Vec<Instruction>, SwigError> {
         let mut signed_instructions = Vec::new();
         let current_slot = current_slot.ok_or(SwigError::SlotRequired)?;
-        let new_odometer = self.odometer.wrapping_add(1);
+        let mut new_odometer = self.odometer;
 
         for instruction in instructions {
+            new_odometer = new_odometer.wrapping_add(1);
             let swig_signed_instructions = SignV2Instruction::new_secp256r1_with_signers(
                 swig_account,
                 swig_wallet_address,
@@ -2238,7 +2250,7 @@ impl ClientRole for Ed25519SessionClientRole {
         sub_account_bump: u8,
         _current_slot: Option<u64>,
     ) -> Result<Vec<Instruction>, SwigError> {
-        let session_key = Pubkey::new_from_array(self.session_authority.public_key);
+        let session_key = Pubkey::new_from_array(self.session_authority.session_key);
         Ok(vec![
             CreateSubAccountInstruction::new_with_ed25519_authority(
                 swig_account,
@@ -2259,7 +2271,7 @@ impl ClientRole for Ed25519SessionClientRole {
         instructions: Vec<Instruction>,
         _current_slot: Option<u64>,
     ) -> Result<Vec<Instruction>, SwigError> {
-        let session_key = Pubkey::new_from_array(self.session_authority.public_key);
+        let session_key = Pubkey::new_from_array(self.session_authority.session_key);
         Ok(vec![SubAccountSignInstruction::new_with_ed25519_authority(
             swig_account,
             sub_account,
@@ -2278,7 +2290,7 @@ impl ClientRole for Ed25519SessionClientRole {
         amount: u64,
         _current_slot: Option<u64>,
     ) -> Result<Vec<Instruction>, SwigError> {
-        let session_key = Pubkey::new_from_array(self.session_authority.public_key);
+        let session_key = Pubkey::new_from_array(self.session_authority.session_key);
 
         // Derive the swig wallet address
         let (swig_wallet_address, _) = Pubkey::find_program_address(
@@ -2311,7 +2323,7 @@ impl ClientRole for Ed25519SessionClientRole {
         amount: u64,
         _current_slot: Option<u64>,
     ) -> Result<Vec<Instruction>, SwigError> {
-        let session_key = Pubkey::new_from_array(self.session_authority.public_key);
+        let session_key = Pubkey::new_from_array(self.session_authority.session_key);
 
         // Derive the swig wallet address
         let (swig_wallet_address, _) = Pubkey::find_program_address(
@@ -2345,7 +2357,7 @@ impl ClientRole for Ed25519SessionClientRole {
         enabled: bool,
         _current_slot: Option<u64>,
     ) -> Result<Vec<Instruction>, SwigError> {
-        let session_key = Pubkey::new_from_array(self.session_authority.public_key);
+        let session_key = Pubkey::new_from_array(self.session_authority.session_key);
         Ok(vec![
             ToggleSubAccountInstruction::new_with_ed25519_authority(
                 swig_account,
@@ -2573,6 +2585,10 @@ impl ClientRole for Ed25519SessionClientRole {
 
     fn authority_bytes(&self) -> Result<Vec<u8>, SwigError> {
         Ok(self.session_authority.into_bytes().unwrap().to_vec())
+    }
+
+    fn lookup_identity(&self) -> Result<Vec<u8>, SwigError> {
+        Ok(self.session_authority.public_key.to_vec())
     }
 
     fn odometer(&self) -> Result<u32, SwigError> {
@@ -3135,6 +3151,15 @@ impl ClientRole for Secp256k1SessionClientRole {
 
     fn authority_bytes(&self) -> Result<Vec<u8>, SwigError> {
         Ok(self.session_authority.into_bytes().unwrap().to_vec())
+    }
+
+    fn lookup_identity(&self) -> Result<Vec<u8>, SwigError> {
+        let key = &self.session_authority.public_key;
+        if key[33..] == [0; 31] {
+            Ok(key[..33].to_vec())
+        } else {
+            Ok(key.to_vec())
+        }
     }
 
     fn odometer(&self) -> Result<u32, SwigError> {
@@ -3702,6 +3727,10 @@ impl ClientRole for Secp256r1SessionClientRole {
 
     fn authority_bytes(&self) -> Result<Vec<u8>, SwigError> {
         Ok(self.session_authority.into_bytes().unwrap().to_vec())
+    }
+
+    fn lookup_identity(&self) -> Result<Vec<u8>, SwigError> {
+        Ok(self.session_authority.public_key.to_vec())
     }
 
     fn odometer(&self) -> Result<u32, SwigError> {
