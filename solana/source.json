@@ -33,7 +33,7 @@
     "test_dependencies": [
       "swig"
     ],
-    "dependency_revision": "60ce03dc31f12f0e36c67503b6dec1e5a261e166"
+    "dependency_revision": "2f5d3b2503410a208ecd038cfaf402cd38acbf6d"
   },
   "scope": "Rust SDK uses the canonical swig-wallet interface and program types; only swig-sdk is published here. Rust fixtures use dependency_revision; TypeScript fixtures use typescript.program_revision for the current authorization-lock ABI. Hosted API, developer, paymaster and MCP packages remain in their source repositories."
 }

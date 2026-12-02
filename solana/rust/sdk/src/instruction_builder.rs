@@ -408,6 +408,22 @@ impl SwigInstructionBuilder {
         )
     }
 
+    /// Creates instruction(s) to validate one batch before setting a rent
+    /// claimer.
+    pub fn validate_rent_claimer(
+        &self,
+        rent_claimer: Pubkey,
+        current_slot: Option<u64>,
+    ) -> Result<Vec<Instruction>, SwigError> {
+        self.client_role.validate_rent_claimer_instruction(
+            self.swig_account,
+            self.payer,
+            self.role_id,
+            rent_claimer,
+            current_slot,
+        )
+    }
+
     /// Creates instruction(s) reserving `amount` of `asset_account` until
     /// `expiry_slot`. Use the swig wallet address and an all-zero mint for
     /// native SOL, or a token account owned by the wallet address and its mint.

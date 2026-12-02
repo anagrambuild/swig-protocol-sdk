@@ -31,8 +31,8 @@ matching protocol dependency releases and a major SDK version bump first:
 adding a variant to the public `Permission` enum affects exhaustive matches.
 
 The Rust manifest and `source.json` pin shared crates and test fixtures to
-`60ce03dc31f12f0e36c67503b6dec1e5a261e166` from
-[wallet PR #250](https://github.com/anagrambuild/swig-wallet/pull/250).
+`2f5d3b2503410a208ecd038cfaf402cd38acbf6d` from
+[wallet PR #252](https://github.com/anagrambuild/swig-wallet/pull/252).
 CI builds that revision for Rust compatibility and candidate-package checks.
 CLI commands remain in `swig-wallet` and consume this SDK.
 

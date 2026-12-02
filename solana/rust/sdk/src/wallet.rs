@@ -45,6 +45,7 @@ use swig_state::{
     tail::{
         authorization_locks::{self, AuthorizationLock},
         rent_claimer,
+        rent_claimer_validation::{self, RentClaimerValidation},
     },
     Transmutable,
 };
@@ -1558,7 +1559,9 @@ impl<'c> SwigWallet<'c> {
         Ok(())
     }
 
-    /// Sets the immutable rent claimer on the wallet
+    /// Sets the immutable rent claimer on the wallet. If more than 16 V2 child
+    /// IDs remain unchecked, first call [`Self::validate_rent_claimer`] in
+    /// batches.
     ///
     /// # Arguments
     ///
@@ -1574,16 +1577,29 @@ impl<'c> SwigWallet<'c> {
             .instruction_builder
             .set_rent_claimer(rent_claimer, Some(current_slot))?;
 
-        let msg = v0::Message::try_compile(
-            &self.fee_payer.pubkey(),
-            &instructions,
-            &[],
-            self.get_current_blockhash()?,
-        )?;
-        let tx = self.sign_admin_message(msg)?;
+        self.send_authority_instructions(instructions)
+    }
 
-        let signature = self.send_and_confirm_transaction(tx)?;
-        self.refresh_after_confirmation(signature)
+    /// Validates up to 16 historical V2 child IDs for the proposed recipient.
+    /// Repeat until the remaining history fits in one batch, then call
+    /// [`Self::set_rent_claimer`]. Progress survives failed transactions. A
+    /// different candidate restarts validation; this does not set a rent claim.
+    /// Each repeated batch needs a fresh blockhash to avoid duplicate
+    /// transactions.
+    pub fn validate_rent_claimer(&mut self, rent_claimer: Pubkey) -> Result<Signature, SwigError> {
+        let current_slot = self.get_current_slot()?;
+        let instructions = self
+            .instruction_builder
+            .validate_rent_claimer(rent_claimer, Some(current_slot))?;
+        self.send_authority_instructions(instructions)
+    }
+
+    /// Returns the candidate and the next historical V2 child ID to validate.
+    /// Finalized wallets have no pending validation entry.
+    pub fn get_rent_claimer_validation(&self) -> Result<Option<RentClaimerValidation>, SwigError> {
+        let data = self.get_swig_account_data()?;
+        let parts = Swig::split_parts(&data).map_err(|_| SwigError::InvalidSwigData)?;
+        rent_claimer_validation::read(parts.tail).map_err(|_| SwigError::InvalidSwigData)
     }
 
     /// Reserves `amount` of `asset_account` until `expiry_slot`.
@@ -1724,8 +1740,7 @@ impl<'c> SwigWallet<'c> {
             &[],
             self.get_current_blockhash()?,
         )?;
-        let keypairs = self.get_keypairs()?;
-        let tx = VersionedTransaction::try_new(VersionedMessage::V0(msg), &keypairs)?;
+        let tx = self.sign_admin_message(msg)?;
         let signature = self.send_and_confirm_transaction(tx)?;
         self.refresh_after_confirmation(signature)
     }
