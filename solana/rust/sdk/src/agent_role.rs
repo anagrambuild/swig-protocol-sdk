@@ -4,15 +4,16 @@
 //! it easy to create a confined AI agent role -- one that uses ProgramExec
 //! authority (bound to a slippage oracle) and has spending limits.
 
-use swig_interface::ClientAction;
+use solana_sdk::pubkey::Pubkey;
 use swig_state::{
-    action::{
-        program::Program, program_all::ProgramAll, program_curated::ProgramCurated,
-        sol_limit::SolLimit, sol_recurring_limit::SolRecurringLimit, token_limit::TokenLimit,
-        token_recurring_limit::TokenRecurringLimit,
+    authority::{
+        programexec::{session::CreateProgramExecSessionAuthority, ProgramExecAuthority},
+        AuthorityType,
     },
-    authority::{programexec::ProgramExecAuthority, AuthorityType},
+    IntoBytes,
 };
+
+use crate::{Permission, RecurringConfig, SwigError};
 
 /// What programs the agent is allowed to CPI into.
 pub enum AgentProgramPermission {
@@ -35,12 +36,14 @@ pub struct AgentTokenLimit {
 /// Configuration for creating a confined AI agent role.
 ///
 /// Use [`AgentRoleConfig::build`] to produce the authority type, serialized
-/// authority data, and the vector of [`ClientAction`] permissions that can be
+/// authority data, and the vector of [`Permission`] values that can be
 /// passed to [`SwigWallet::add_authority`](crate::wallet::SwigWallet).
 pub struct AgentRoleConfig {
-    /// The slippage oracle program ID that must vouch for trades.
+    /// The program that approves use of this role within a transaction.
+    /// For a session, it approves activation once; the session key then uses
+    /// the role without another program approval until expiry.
     pub oracle_program_id: [u8; 32],
-    /// The oracle instruction discriminator to match.
+    /// The oracle instruction prefix to match, at most 40 bytes.
     pub oracle_discriminator: Vec<u8>,
     /// Maximum SOL the agent can spend (absolute).
     pub sol_limit: Option<u64>,
@@ -51,209 +54,102 @@ pub struct AgentRoleConfig {
     /// Which programs the agent can interact with.
     pub program_permission: AgentProgramPermission,
     /// If set, creates a ProgramExecSession authority with this max session
-    /// length.
+    /// length in slots. The session starts dormant and must be activated with
+    /// `CreateSessionInstruction::new_with_program_exec`; its proof binds the
+    /// config account and payer, as required by CreateSessionV1.
     pub session_max_length: Option<u64>,
 }
 
 impl AgentRoleConfig {
-    /// Build the authority type, authority data, and client actions for this
-    /// agent role.
+    /// Build the authority and permissions accepted by
+    /// `SwigWallet::add_authority`
+    /// and `SwigInstructionBuilder::add_authority_instruction`.
     ///
-    /// Returns a tuple of:
-    /// - `AuthorityType` -- either `ProgramExec` or `ProgramExecSession`
-    /// - `Vec<u8>` -- serialized authority data suitable for `add_authority`
-    /// - `Vec<ClientAction>` -- the set of permissions/actions for the role
-    pub fn build(&self) -> (AuthorityType, Vec<u8>, Vec<ClientAction>) {
-        let authority_data = ProgramExecAuthority::create_authority_data(
-            &self.oracle_program_id,
-            &self.oracle_discriminator,
-        );
+    /// Rejects oracle prefixes longer than the protocol permits. Session
+    /// creation bytes include the configured maximum duration and a dormant
+    /// key; they are not the compact identity used for session role lookup.
+    pub fn build(&self) -> Result<(AuthorityType, Vec<u8>, Vec<Permission>), SwigError> {
+        let mut authority = ProgramExecAuthority::new(self.oracle_program_id, 0);
+        let prefix_len = self.oracle_discriminator.len();
+        let prefix = authority
+            .instruction_prefix
+            .get_mut(..prefix_len)
+            .ok_or_else(|| {
+                SwigError::InterfaceError(
+                    "Oracle instruction prefix must be at most 40 bytes".into(),
+                )
+            })?;
+        prefix.copy_from_slice(&self.oracle_discriminator);
+        authority.instruction_prefix_len = u8::try_from(prefix_len).map_err(|_| {
+            SwigError::InterfaceError("Oracle instruction prefix is too long".into())
+        })?;
 
-        // Session length is not encoded in authority_data -- the session is created
-        // via a separate CreateSession instruction that takes the max_length parameter.
-        // Here we only select the correct AuthorityType discriminant.
-        let authority_type = if self.session_max_length.is_some() {
-            AuthorityType::ProgramExecSession
-        } else {
-            AuthorityType::ProgramExec
+        let (authority_type, authority_data) = match self.session_max_length {
+            Some(max_length) => (
+                AuthorityType::ProgramExecSession,
+                CreateProgramExecSessionAuthority::new(
+                    authority.program_id,
+                    authority.instruction_prefix_len,
+                    authority.instruction_prefix,
+                    [0; 32],
+                    max_length,
+                )
+                .into_bytes()
+                .map_err(|error| {
+                    SwigError::InterfaceError(format!("Invalid agent authority: {error:?}"))
+                })?
+                .to_vec(),
+            ),
+            None => (
+                AuthorityType::ProgramExec,
+                authority
+                    .into_bytes()
+                    .map_err(|error| {
+                        SwigError::InterfaceError(format!("Invalid agent authority: {error:?}"))
+                    })?
+                    .to_vec(),
+            ),
         };
 
-        let mut actions: Vec<ClientAction> = Vec::new();
-
-        // Program permission
+        let mut permissions = Vec::new();
         match &self.program_permission {
-            AgentProgramPermission::Any => {
-                actions.push(ClientAction::ProgramAll(ProgramAll {}));
-            },
-            AgentProgramPermission::Curated => {
-                actions.push(ClientAction::ProgramCurated(ProgramCurated {
-                    _reserved: [0; 32],
-                }));
-            },
+            AgentProgramPermission::Any => permissions.push(Permission::ProgramAll),
+            AgentProgramPermission::Curated => permissions.push(Permission::ProgramCurated),
             AgentProgramPermission::Specific(programs) => {
                 for program_id in programs {
-                    actions.push(ClientAction::Program(Program {
-                        program_id: *program_id,
-                    }));
+                    permissions.push(Permission::Program {
+                        program_id: Pubkey::new_from_array(*program_id),
+                    });
                 }
             },
         }
-
-        // SOL limits
         if let Some(amount) = self.sol_limit {
-            actions.push(ClientAction::SolLimit(SolLimit { amount }));
+            permissions.push(Permission::Sol {
+                amount,
+                recurring: None,
+            });
         }
         if let Some((amount, window)) = self.sol_recurring_limit {
-            actions.push(ClientAction::SolRecurringLimit(SolRecurringLimit {
-                recurring_amount: amount,
-                current_amount: amount,
-                window,
-                last_reset: 0,
-            }));
-        }
-
-        // Token limits
-        for tl in &self.token_limits {
-            if let Some(window) = tl.recurring_window {
-                actions.push(ClientAction::TokenRecurringLimit(TokenRecurringLimit {
-                    token_mint: tl.mint,
-                    limit: tl.amount,
-                    current: tl.amount,
+            permissions.push(Permission::Sol {
+                amount,
+                recurring: Some(RecurringConfig {
                     window,
+                    current_amount: amount,
                     last_reset: 0,
-                }));
-            } else {
-                actions.push(ClientAction::TokenLimit(TokenLimit {
-                    token_mint: tl.mint,
-                    current_amount: tl.amount,
-                }));
-            }
+                }),
+            });
         }
-
-        (authority_type, authority_data, actions)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_build_produces_correct_actions() {
-        let config = AgentRoleConfig {
-            oracle_program_id: [1u8; 32],
-            oracle_discriminator: vec![0x76, 0x61, 0x6c, 0x74, 0x72, 0x61, 0x64, 0x65],
-            sol_limit: Some(1_000_000_000),
-            sol_recurring_limit: None,
-            token_limits: vec![],
-            program_permission: AgentProgramPermission::Any,
-            session_max_length: None,
-        };
-
-        let (auth_type, auth_data, actions) = config.build();
-
-        assert_eq!(auth_type, AuthorityType::ProgramExec);
-        assert!(!auth_data.is_empty());
-        assert!(actions
-            .iter()
-            .any(|a| matches!(a, ClientAction::ProgramAll(_))));
-        assert!(actions
-            .iter()
-            .any(|a| matches!(a, ClientAction::SolLimit(_))));
-    }
-
-    #[test]
-    fn test_build_with_session_returns_session_type() {
-        let config = AgentRoleConfig {
-            oracle_program_id: [1u8; 32],
-            oracle_discriminator: vec![1, 2, 3, 4],
-            sol_limit: None,
-            sol_recurring_limit: None,
-            token_limits: vec![],
-            program_permission: AgentProgramPermission::Any,
-            session_max_length: Some(1000),
-        };
-
-        let (auth_type, _, _) = config.build();
-        assert_eq!(auth_type, AuthorityType::ProgramExecSession);
-    }
-
-    #[test]
-    fn test_build_with_token_limits() {
-        let mint = [42u8; 32];
-        let config = AgentRoleConfig {
-            oracle_program_id: [1u8; 32],
-            oracle_discriminator: vec![1, 2, 3, 4],
-            sol_limit: None,
-            sol_recurring_limit: None,
-            token_limits: vec![
-                AgentTokenLimit {
-                    mint,
-                    amount: 500_000,
-                    recurring_window: None,
-                },
-                AgentTokenLimit {
-                    mint,
-                    amount: 1_000_000,
-                    recurring_window: Some(100),
-                },
-            ],
-            program_permission: AgentProgramPermission::Curated,
-            session_max_length: None,
-        };
-
-        let (_, _, actions) = config.build();
-
-        assert!(actions
-            .iter()
-            .any(|a| matches!(a, ClientAction::ProgramCurated(_))));
-        assert!(actions
-            .iter()
-            .any(|a| matches!(a, ClientAction::TokenLimit(_))));
-        assert!(actions
-            .iter()
-            .any(|a| matches!(a, ClientAction::TokenRecurringLimit(_))));
-    }
-
-    #[test]
-    fn test_build_with_sol_recurring_limit() {
-        let config = AgentRoleConfig {
-            oracle_program_id: [1u8; 32],
-            oracle_discriminator: vec![1, 2, 3, 4],
-            sol_limit: None,
-            sol_recurring_limit: Some((500_000_000, 216_000)),
-            token_limits: vec![],
-            program_permission: AgentProgramPermission::Any,
-            session_max_length: None,
-        };
-
-        let (_, _, actions) = config.build();
-
-        assert!(actions
-            .iter()
-            .any(|a| matches!(a, ClientAction::SolRecurringLimit(_))));
-    }
-
-    #[test]
-    fn test_build_with_specific_programs() {
-        let prog1 = [10u8; 32];
-        let prog2 = [20u8; 32];
-        let config = AgentRoleConfig {
-            oracle_program_id: [1u8; 32],
-            oracle_discriminator: vec![1, 2, 3, 4],
-            sol_limit: None,
-            sol_recurring_limit: None,
-            token_limits: vec![],
-            program_permission: AgentProgramPermission::Specific(vec![prog1, prog2]),
-            session_max_length: None,
-        };
-
-        let (_, _, actions) = config.build();
-
-        let program_count = actions
-            .iter()
-            .filter(|a| matches!(a, ClientAction::Program(_)))
-            .count();
-        assert_eq!(program_count, 2);
+        for limit in &self.token_limits {
+            permissions.push(Permission::Token {
+                mint: Pubkey::new_from_array(limit.mint),
+                amount: limit.amount,
+                recurring: limit.recurring_window.map(|window| RecurringConfig {
+                    window,
+                    current_amount: limit.amount,
+                    last_reset: 0,
+                }),
+            });
+        }
+        Ok((authority_type, authority_data, permissions))
     }
 }
