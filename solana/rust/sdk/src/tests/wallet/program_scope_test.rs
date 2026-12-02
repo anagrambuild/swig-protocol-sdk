@@ -141,7 +141,7 @@ fn should_token_transfer_with_recurring_limit_program_scope() {
             program_id: spl_token::ID,
             target_account: swig_ata,
             numeric_type: 2, // U64
-            limit: Some(transfer_limit),
+            limit: Some(u128::from(transfer_limit)),
             window: Some(window_size),
             balance_field_start: Some(64),
             balance_field_end: Some(72),

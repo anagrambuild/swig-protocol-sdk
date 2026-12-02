@@ -77,7 +77,8 @@ impl SwigInstructionBuilder {
     }
 
     /// Binds all subsequent operations to the reserved config address. The
-    /// role may be a current, rotated authority when reopening an active wallet.
+    /// role may be a current, rotated authority when reopening an active
+    /// wallet.
     pub fn from_reservation(
         reservation: swig_interface::reservation::ReservationV1,
         client_role: Box<dyn ClientRole>,
@@ -161,7 +162,7 @@ impl SwigInstructionBuilder {
     /// Returns a `Result` containing the SignV2 instruction or a `SwigError`
     pub fn sign_v2_instruction(
         &mut self,
-        instructions: Vec<Instruction>,
+        mut instructions: Vec<Instruction>,
         current_slot: Option<u64>,
     ) -> Result<Vec<Instruction>, SwigError> {
         // Derive the swig_wallet_address from the swig account
@@ -171,6 +172,12 @@ impl SwigInstructionBuilder {
             &program_id(),
         );
 
+        // The compiled transaction always promotes its fee payer to writable.
+        for account in instructions.iter_mut().flat_map(|ix| &mut ix.accounts) {
+            if account.pubkey == self.payer {
+                account.is_writable = true;
+            }
+        }
         self.client_role.sign_v2_instruction(
             self.swig_account,
             swig_wallet_address,
@@ -179,6 +186,60 @@ impl SwigInstructionBuilder {
             current_slot,
             core::slice::from_ref(&self.payer),
         )
+    }
+
+    pub(crate) fn sign_v2_instruction_from_state(
+        &mut self,
+        instructions: Vec<Instruction>,
+        current_slot: u64,
+        data: &[u8],
+    ) -> Result<Vec<Instruction>, SwigError> {
+        if !matches!(
+            self.client_role.authority_type(),
+            AuthorityType::Secp256k1 | AuthorityType::Secp256r1
+        ) {
+            return self.sign_v2_instruction(instructions, Some(current_slot));
+        }
+        let swig = SwigWithRoles::from_bytes(data).map_err(|_| SwigError::InvalidSwigData)?;
+        let role = swig
+            .get_role(self.role_id)
+            .map_err(|_| SwigError::InvalidSwigData)?
+            .ok_or(SwigError::AuthorityNotFound)?;
+        let counter = role
+            .authority
+            .signature_odometer()
+            .ok_or(SwigError::CounterNotSet)?;
+        let identity = swig_state::authority::counter::SecpCounter {
+            authority_type: role.authority.authority_type(),
+            public_key: role
+                .authority
+                .identity()
+                .map_err(|_| SwigError::InvalidSwigData)?
+                .try_into()
+                .map_err(|_| SwigError::InvalidSwigData)?,
+            counter,
+        };
+        let roles = swig_state::swig::Swig::split_parts(data)
+            .map_err(|_| SwigError::InvalidSwigData)?
+            .roles;
+        let maximum = swig_state::authority::counter::inherited_counter(roles, &identity)
+            .map_err(|_| SwigError::InvalidSwigData)?;
+        let cached = self.client_role.odometer()?;
+        let result = (|| {
+            let mut signed = Vec::new();
+            let mut previous = counter;
+            for (index, instruction) in instructions.into_iter().enumerate() {
+                if index == 1 {
+                    previous = maximum.wrapping_add(1);
+                }
+                self.client_role.update_odometer(previous)?;
+                signed.extend(self.sign_v2_instruction(vec![instruction], Some(current_slot))?);
+                previous = previous.wrapping_add(1);
+            }
+            Ok(signed)
+        })();
+        self.client_role.update_odometer(cached)?;
+        result
     }
 
     /// Creates an instruction to add a new authority to the wallet
@@ -347,6 +408,60 @@ impl SwigInstructionBuilder {
         )
     }
 
+    /// Creates instruction(s) reserving `amount` of `asset_account` until
+    /// `expiry_slot`. Use the swig wallet address and an all-zero mint for
+    /// native SOL, or a token account owned by the wallet address and its mint.
+    pub fn add_authorization_lock(
+        &self,
+        asset_account: Pubkey,
+        mint: [u8; 32],
+        amount: u64,
+        expiry_slot: u64,
+        current_slot: Option<u64>,
+    ) -> Result<Vec<Instruction>, SwigError> {
+        let swig_wallet_address = Pubkey::find_program_address(
+            &swig_wallet_address_seeds(self.swig_account.as_ref()),
+            &swig_interface::program_id(),
+        )
+        .0;
+        self.client_role.add_authorization_lock_instruction(
+            self.swig_account,
+            self.payer,
+            self.role_id,
+            swig_wallet_address,
+            asset_account,
+            mint,
+            amount,
+            expiry_slot,
+            current_slot,
+        )
+    }
+
+    /// Creates instruction(s) releasing a lock, or pruning one once expired or
+    /// fully captured. Pass the wallet's rent claimer when one is
+    /// configured.
+    pub fn remove_authorization_lock(
+        &self,
+        lock_id: u32,
+        rent_claimer: Option<Pubkey>,
+        current_slot: Option<u64>,
+    ) -> Result<Vec<Instruction>, SwigError> {
+        let swig_wallet_address = Pubkey::find_program_address(
+            &swig_wallet_address_seeds(self.swig_account.as_ref()),
+            &swig_interface::program_id(),
+        )
+        .0;
+        self.client_role.remove_authorization_lock_instruction(
+            self.swig_account,
+            self.payer,
+            self.role_id,
+            swig_wallet_address,
+            lock_id,
+            rent_claimer,
+            current_slot,
+        )
+    }
+
     /// Returns the actual config PDA for either namespace, cached at
     /// construction. Use this address to identify the wallet; its ID alone
     /// is insufficient.
@@ -448,9 +563,14 @@ impl SwigInstructionBuilder {
         Ok(())
     }
 
-    /// Resolves the current signer from stored roles and synchronizes its replay
-    /// counter. Both legacy and reserved wallets use this initialization path.
-    pub(crate) fn load_current_role(&mut self, data: &[u8]) -> Result<CurrentRole, SwigError> {
+    /// Resolves the current signer from stored roles and synchronizes its
+    /// replay counter. Both legacy and reserved wallets use this
+    /// initialization path.
+    pub(crate) fn load_current_role(
+        &mut self,
+        data: &[u8],
+        selected_role: Option<u32>,
+    ) -> Result<CurrentRole, SwigError> {
         let seeds = config_seeds(data).map_err(|_| SwigError::InvalidSwigData)?;
         let address = Pubkey::create_program_address(&seeds, &program_id())
             .map_err(|_| SwigError::InvalidSwigData)?;
@@ -470,11 +590,15 @@ impl SwigInstructionBuilder {
                 return Err(SwigError::InvalidSwigData);
             }
         }
-        let authority = self.client_role.authority_bytes()?;
-        let role_id = swig
-            .lookup_role_id(&authority)
-            .map_err(|_| SwigError::InvalidSwigData)?
-            .ok_or(SwigError::AuthorityNotFound)?;
+        let role_id = match selected_role {
+            Some(role_id) => role_id,
+            None => {
+                let authority = self.client_role.lookup_identity()?;
+                swig.lookup_role_id_with_type(&authority, Some(self.client_role.authority_type()))
+                    .map_err(|_| SwigError::InvalidSwigData)?
+                    .ok_or(SwigError::AuthorityNotFound)?
+            },
+        };
         let role = swig
             .get_role(role_id)
             .map_err(|_| SwigError::InvalidSwigData)?
@@ -801,7 +925,7 @@ impl SwigInstructionBuilder {
     /// Returns a `Result` containing the authority's public key as bytes or a
     /// `SwigError`
     pub fn get_current_authority(&self) -> Result<Vec<u8>, SwigError> {
-        self.client_role.authority_bytes()
+        self.client_role.lookup_identity()
     }
 
     /// Returns the odometer for the current authority if it is a Secp based

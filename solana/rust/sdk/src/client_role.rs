@@ -1,8 +1,9 @@
 use solana_program::{instruction::Instruction, pubkey::Pubkey};
 use swig_interface::{
-    AddAuthorityInstruction, AuthorityConfig, AuthorityRentAccounts, ClientAction,
-    CreateSessionInstruction, CreateSubAccountInstruction, CreateSubAccountV2Instruction,
-    RemoveAuthorityInstruction, SetRentClaimerV1Instruction, SignV2Instruction,
+    AddAuthorityInstruction, AddAuthorizationLockV1Instruction, AuthorityConfig,
+    AuthorityRentAccounts, ClientAction, CreateSessionInstruction, CreateSubAccountInstruction,
+    CreateSubAccountV2Instruction, RemoveAuthorityInstruction,
+    RemoveAuthorizationLockV1Instruction, SetRentClaimerV1Instruction, SignV2Instruction,
     SubAccountSignInstruction, SubAccountSignV2Instruction, ToggleSubAccountInstruction,
     ToggleSubAccountV2Instruction, UpdateAuthorityData, UpdateAuthorityInstruction,
     WithdrawFromSubAccountInstruction, WithdrawFromSubAccountV2Instruction,
@@ -184,6 +185,51 @@ pub trait ClientRole {
         current_slot: Option<u64>,
     ) -> Result<Vec<Instruction>, SwigError>;
 
+    /// Creates an add-authorization-lock instruction reserving `amount` of
+    /// `asset_account` (the swig wallet address for native SOL, or a token
+    /// account it owns) until `expiry_slot`.
+    ///
+    /// Defaults to unsupported; authority types that support locks override
+    /// this.
+    #[allow(clippy::too_many_arguments)]
+    fn add_authorization_lock_instruction(
+        &self,
+        _swig_account: Pubkey,
+        _payer: Pubkey,
+        _role_id: u32,
+        _swig_wallet_address: Pubkey,
+        _asset_account: Pubkey,
+        _mint: [u8; 32],
+        _amount: u64,
+        _expiry_slot: u64,
+        _current_slot: Option<u64>,
+    ) -> Result<Vec<Instruction>, SwigError> {
+        Err(SwigError::InterfaceError(
+            "Authorization locks not supported for this authority type".to_string(),
+        ))
+    }
+
+    /// Creates a remove-authorization-lock instruction. Pass the wallet's rent
+    /// claimer when one is configured.
+    ///
+    /// Defaults to unsupported; authority types that support locks override
+    /// this.
+    #[allow(clippy::too_many_arguments)] // Mirrors the canonical instruction accounts and replay inputs.
+    fn remove_authorization_lock_instruction(
+        &self,
+        _swig_account: Pubkey,
+        _payer: Pubkey,
+        _role_id: u32,
+        _swig_wallet_address: Pubkey,
+        _lock_id: u32,
+        _rent_claimer: Option<Pubkey>,
+        _current_slot: Option<u64>,
+    ) -> Result<Vec<Instruction>, SwigError> {
+        Err(SwigError::InterfaceError(
+            "Authorization locks not supported for this authority type".to_string(),
+        ))
+    }
+
     /// Creates a V2 create-sub-account instruction. `sub_account_state` and
     /// `sub_account` are the (already derived) state and asset PDAs for the
     /// next sub-account id.
@@ -280,6 +326,11 @@ pub trait ClientRole {
 
     /// Returns the authority bytes for creating the Swig account
     fn authority_bytes(&self) -> Result<Vec<u8>, SwigError>;
+
+    /// Returns the public identity used to locate an existing role.
+    fn lookup_identity(&self) -> Result<Vec<u8>, SwigError> {
+        self.authority_bytes()
+    }
 
     /// Returns the odometer for the current authority if it is a Secp256k1
     /// authority
@@ -578,6 +629,56 @@ impl ClientRole for Ed25519ClientRole {
         ])
     }
 
+    fn add_authorization_lock_instruction(
+        &self,
+        swig_account: Pubkey,
+        payer: Pubkey,
+        role_id: u32,
+        swig_wallet_address: Pubkey,
+        asset_account: Pubkey,
+        mint: [u8; 32],
+        amount: u64,
+        expiry_slot: u64,
+        _current_slot: Option<u64>,
+    ) -> Result<Vec<Instruction>, SwigError> {
+        Ok(vec![
+            AddAuthorizationLockV1Instruction::new_with_ed25519_authority(
+                swig_account,
+                payer,
+                self.authority,
+                swig_wallet_address,
+                asset_account,
+                role_id,
+                mint,
+                amount,
+                expiry_slot,
+            )?,
+        ])
+    }
+
+    fn remove_authorization_lock_instruction(
+        &self,
+        swig_account: Pubkey,
+        payer: Pubkey,
+        role_id: u32,
+        swig_wallet_address: Pubkey,
+        lock_id: u32,
+        rent_claimer: Option<Pubkey>,
+        _current_slot: Option<u64>,
+    ) -> Result<Vec<Instruction>, SwigError> {
+        Ok(vec![
+            RemoveAuthorizationLockV1Instruction::new_with_ed25519_authority(
+                swig_account,
+                payer,
+                self.authority,
+                swig_wallet_address,
+                role_id,
+                lock_id,
+                rent_claimer,
+            )?,
+        ])
+    }
+
     fn create_sub_account_v2_instruction(
         &self,
         swig_account: Pubkey,
@@ -808,7 +909,10 @@ impl ClientRole for Secp256k1ClientRole {
             role_id,
             AuthorityConfig {
                 authority_type: new_authority_type,
-                authority: &new_authority[1..],
+                authority: match (new_authority_type, new_authority) {
+                    (AuthorityType::Secp256k1, [4, key @ ..]) if key.len() == 64 => key,
+                    _ => new_authority,
+                },
             },
             actions,
         )?;
@@ -1100,6 +1204,64 @@ impl ClientRole for Secp256k1ClientRole {
         ])
     }
 
+    fn add_authorization_lock_instruction(
+        &self,
+        swig_account: Pubkey,
+        payer: Pubkey,
+        role_id: u32,
+        swig_wallet_address: Pubkey,
+        asset_account: Pubkey,
+        mint: [u8; 32],
+        amount: u64,
+        expiry_slot: u64,
+        current_slot: Option<u64>,
+    ) -> Result<Vec<Instruction>, SwigError> {
+        let current_slot = current_slot.ok_or(SwigError::CurrentSlotNotSet)?;
+        let new_odometer = self.odometer.wrapping_add(1);
+        Ok(vec![
+            AddAuthorizationLockV1Instruction::new_with_secp256k1_authority(
+                swig_account,
+                payer,
+                &self.signing_fn,
+                current_slot,
+                new_odometer,
+                swig_wallet_address,
+                asset_account,
+                role_id,
+                mint,
+                amount,
+                expiry_slot,
+            )?,
+        ])
+    }
+
+    fn remove_authorization_lock_instruction(
+        &self,
+        swig_account: Pubkey,
+        payer: Pubkey,
+        role_id: u32,
+        swig_wallet_address: Pubkey,
+        lock_id: u32,
+        rent_claimer: Option<Pubkey>,
+        current_slot: Option<u64>,
+    ) -> Result<Vec<Instruction>, SwigError> {
+        let current_slot = current_slot.ok_or(SwigError::CurrentSlotNotSet)?;
+        let new_odometer = self.odometer.wrapping_add(1);
+        Ok(vec![
+            RemoveAuthorizationLockV1Instruction::new_with_secp256k1_authority(
+                swig_account,
+                payer,
+                &self.signing_fn,
+                current_slot,
+                new_odometer,
+                swig_wallet_address,
+                role_id,
+                lock_id,
+                rent_claimer,
+            )?,
+        ])
+    }
+
     fn create_sub_account_v2_instruction(
         &self,
         swig_account: Pubkey,
@@ -1299,9 +1461,10 @@ impl ClientRole for Secp256k1ClientRole {
     ) -> Result<Vec<Instruction>, SwigError> {
         let mut signed_instructions = Vec::new();
         let current_slot = current_slot.ok_or(SwigError::SlotRequired)?;
-        let new_odometer = self.odometer.wrapping_add(1);
+        let mut new_odometer = self.odometer;
 
         for instruction in instructions {
+            new_odometer = new_odometer.wrapping_add(1);
             let swig_signed_instruction = SignV2Instruction::new_secp256k1_with_signers(
                 swig_account,
                 swig_wallet_address,
@@ -1668,6 +1831,66 @@ impl ClientRole for Secp256r1ClientRole {
         )?)
     }
 
+    fn add_authorization_lock_instruction(
+        &self,
+        swig_account: Pubkey,
+        payer: Pubkey,
+        role_id: u32,
+        swig_wallet_address: Pubkey,
+        asset_account: Pubkey,
+        mint: [u8; 32],
+        amount: u64,
+        expiry_slot: u64,
+        current_slot: Option<u64>,
+    ) -> Result<Vec<Instruction>, SwigError> {
+        let current_slot = current_slot.ok_or(SwigError::CurrentSlotNotSet)?;
+        let new_odometer = self.odometer.wrapping_add(1);
+        Ok(
+            AddAuthorizationLockV1Instruction::new_with_secp256r1_authority(
+                swig_account,
+                payer,
+                &self.signing_fn,
+                current_slot,
+                new_odometer,
+                swig_wallet_address,
+                asset_account,
+                role_id,
+                mint,
+                amount,
+                expiry_slot,
+                &self.authority,
+            )?,
+        )
+    }
+
+    fn remove_authorization_lock_instruction(
+        &self,
+        swig_account: Pubkey,
+        payer: Pubkey,
+        role_id: u32,
+        swig_wallet_address: Pubkey,
+        lock_id: u32,
+        rent_claimer: Option<Pubkey>,
+        current_slot: Option<u64>,
+    ) -> Result<Vec<Instruction>, SwigError> {
+        let current_slot = current_slot.ok_or(SwigError::CurrentSlotNotSet)?;
+        let new_odometer = self.odometer.wrapping_add(1);
+        Ok(
+            RemoveAuthorizationLockV1Instruction::new_with_secp256r1_authority(
+                swig_account,
+                payer,
+                &self.signing_fn,
+                current_slot,
+                new_odometer,
+                swig_wallet_address,
+                role_id,
+                lock_id,
+                rent_claimer,
+                &self.authority,
+            )?,
+        )
+    }
+
     fn create_sub_account_v2_instruction(
         &self,
         swig_account: Pubkey,
@@ -1853,9 +2076,10 @@ impl ClientRole for Secp256r1ClientRole {
     ) -> Result<Vec<Instruction>, SwigError> {
         let mut signed_instructions = Vec::new();
         let current_slot = current_slot.ok_or(SwigError::SlotRequired)?;
-        let new_odometer = self.odometer.wrapping_add(1);
+        let mut new_odometer = self.odometer;
 
         for instruction in instructions {
+            new_odometer = new_odometer.wrapping_add(1);
             let swig_signed_instructions = SignV2Instruction::new_secp256r1_with_signers(
                 swig_account,
                 swig_wallet_address,
@@ -2026,7 +2250,7 @@ impl ClientRole for Ed25519SessionClientRole {
         sub_account_bump: u8,
         _current_slot: Option<u64>,
     ) -> Result<Vec<Instruction>, SwigError> {
-        let session_key = Pubkey::new_from_array(self.session_authority.public_key);
+        let session_key = Pubkey::new_from_array(self.session_authority.session_key);
         Ok(vec![
             CreateSubAccountInstruction::new_with_ed25519_authority(
                 swig_account,
@@ -2047,7 +2271,7 @@ impl ClientRole for Ed25519SessionClientRole {
         instructions: Vec<Instruction>,
         _current_slot: Option<u64>,
     ) -> Result<Vec<Instruction>, SwigError> {
-        let session_key = Pubkey::new_from_array(self.session_authority.public_key);
+        let session_key = Pubkey::new_from_array(self.session_authority.session_key);
         Ok(vec![SubAccountSignInstruction::new_with_ed25519_authority(
             swig_account,
             sub_account,
@@ -2066,7 +2290,7 @@ impl ClientRole for Ed25519SessionClientRole {
         amount: u64,
         _current_slot: Option<u64>,
     ) -> Result<Vec<Instruction>, SwigError> {
-        let session_key = Pubkey::new_from_array(self.session_authority.public_key);
+        let session_key = Pubkey::new_from_array(self.session_authority.session_key);
 
         // Derive the swig wallet address
         let (swig_wallet_address, _) = Pubkey::find_program_address(
@@ -2099,7 +2323,7 @@ impl ClientRole for Ed25519SessionClientRole {
         amount: u64,
         _current_slot: Option<u64>,
     ) -> Result<Vec<Instruction>, SwigError> {
-        let session_key = Pubkey::new_from_array(self.session_authority.public_key);
+        let session_key = Pubkey::new_from_array(self.session_authority.session_key);
 
         // Derive the swig wallet address
         let (swig_wallet_address, _) = Pubkey::find_program_address(
@@ -2133,7 +2357,7 @@ impl ClientRole for Ed25519SessionClientRole {
         enabled: bool,
         _current_slot: Option<u64>,
     ) -> Result<Vec<Instruction>, SwigError> {
-        let session_key = Pubkey::new_from_array(self.session_authority.public_key);
+        let session_key = Pubkey::new_from_array(self.session_authority.session_key);
         Ok(vec![
             ToggleSubAccountInstruction::new_with_ed25519_authority(
                 swig_account,
@@ -2163,6 +2387,56 @@ impl ClientRole for Ed25519SessionClientRole {
                 session_key,
                 role_id,
                 rent_claimer.to_bytes(),
+            )?,
+        ])
+    }
+
+    fn add_authorization_lock_instruction(
+        &self,
+        swig_account: Pubkey,
+        payer: Pubkey,
+        role_id: u32,
+        swig_wallet_address: Pubkey,
+        asset_account: Pubkey,
+        mint: [u8; 32],
+        amount: u64,
+        expiry_slot: u64,
+        _current_slot: Option<u64>,
+    ) -> Result<Vec<Instruction>, SwigError> {
+        Ok(vec![
+            AddAuthorizationLockV1Instruction::new_with_ed25519_authority(
+                swig_account,
+                payer,
+                Pubkey::new_from_array(self.session_authority.session_key),
+                swig_wallet_address,
+                asset_account,
+                role_id,
+                mint,
+                amount,
+                expiry_slot,
+            )?,
+        ])
+    }
+
+    fn remove_authorization_lock_instruction(
+        &self,
+        swig_account: Pubkey,
+        payer: Pubkey,
+        role_id: u32,
+        swig_wallet_address: Pubkey,
+        lock_id: u32,
+        rent_claimer: Option<Pubkey>,
+        _current_slot: Option<u64>,
+    ) -> Result<Vec<Instruction>, SwigError> {
+        Ok(vec![
+            RemoveAuthorizationLockV1Instruction::new_with_ed25519_authority(
+                swig_account,
+                payer,
+                Pubkey::new_from_array(self.session_authority.session_key),
+                swig_wallet_address,
+                role_id,
+                lock_id,
+                rent_claimer,
             )?,
         ])
     }
@@ -2311,6 +2585,10 @@ impl ClientRole for Ed25519SessionClientRole {
 
     fn authority_bytes(&self) -> Result<Vec<u8>, SwigError> {
         Ok(self.session_authority.into_bytes().unwrap().to_vec())
+    }
+
+    fn lookup_identity(&self) -> Result<Vec<u8>, SwigError> {
+        Ok(self.session_authority.public_key.to_vec())
     }
 
     fn odometer(&self) -> Result<u32, SwigError> {
@@ -2679,6 +2957,56 @@ impl ClientRole for Secp256k1SessionClientRole {
         ])
     }
 
+    fn add_authorization_lock_instruction(
+        &self,
+        swig_account: Pubkey,
+        payer: Pubkey,
+        role_id: u32,
+        swig_wallet_address: Pubkey,
+        asset_account: Pubkey,
+        mint: [u8; 32],
+        amount: u64,
+        expiry_slot: u64,
+        _current_slot: Option<u64>,
+    ) -> Result<Vec<Instruction>, SwigError> {
+        Ok(vec![
+            AddAuthorizationLockV1Instruction::new_with_ed25519_authority(
+                swig_account,
+                payer,
+                Pubkey::new_from_array(self.session_authority.session_key),
+                swig_wallet_address,
+                asset_account,
+                role_id,
+                mint,
+                amount,
+                expiry_slot,
+            )?,
+        ])
+    }
+
+    fn remove_authorization_lock_instruction(
+        &self,
+        swig_account: Pubkey,
+        payer: Pubkey,
+        role_id: u32,
+        swig_wallet_address: Pubkey,
+        lock_id: u32,
+        rent_claimer: Option<Pubkey>,
+        _current_slot: Option<u64>,
+    ) -> Result<Vec<Instruction>, SwigError> {
+        Ok(vec![
+            RemoveAuthorizationLockV1Instruction::new_with_ed25519_authority(
+                swig_account,
+                payer,
+                Pubkey::new_from_array(self.session_authority.session_key),
+                swig_wallet_address,
+                role_id,
+                lock_id,
+                rent_claimer,
+            )?,
+        ])
+    }
+
     fn create_sub_account_v2_instruction(
         &self,
         swig_account: Pubkey,
@@ -2823,6 +3151,15 @@ impl ClientRole for Secp256k1SessionClientRole {
 
     fn authority_bytes(&self) -> Result<Vec<u8>, SwigError> {
         Ok(self.session_authority.into_bytes().unwrap().to_vec())
+    }
+
+    fn lookup_identity(&self) -> Result<Vec<u8>, SwigError> {
+        let key = &self.session_authority.public_key;
+        if key[33..] == [0; 31] {
+            Ok(key[..33].to_vec())
+        } else {
+            Ok(key.to_vec())
+        }
     }
 
     fn odometer(&self) -> Result<u32, SwigError> {
@@ -3196,6 +3533,56 @@ impl ClientRole for Secp256r1SessionClientRole {
         ])
     }
 
+    fn add_authorization_lock_instruction(
+        &self,
+        swig_account: Pubkey,
+        payer: Pubkey,
+        role_id: u32,
+        swig_wallet_address: Pubkey,
+        asset_account: Pubkey,
+        mint: [u8; 32],
+        amount: u64,
+        expiry_slot: u64,
+        _current_slot: Option<u64>,
+    ) -> Result<Vec<Instruction>, SwigError> {
+        Ok(vec![
+            AddAuthorizationLockV1Instruction::new_with_ed25519_authority(
+                swig_account,
+                payer,
+                Pubkey::new_from_array(self.session_authority.session_key),
+                swig_wallet_address,
+                asset_account,
+                role_id,
+                mint,
+                amount,
+                expiry_slot,
+            )?,
+        ])
+    }
+
+    fn remove_authorization_lock_instruction(
+        &self,
+        swig_account: Pubkey,
+        payer: Pubkey,
+        role_id: u32,
+        swig_wallet_address: Pubkey,
+        lock_id: u32,
+        rent_claimer: Option<Pubkey>,
+        _current_slot: Option<u64>,
+    ) -> Result<Vec<Instruction>, SwigError> {
+        Ok(vec![
+            RemoveAuthorizationLockV1Instruction::new_with_ed25519_authority(
+                swig_account,
+                payer,
+                Pubkey::new_from_array(self.session_authority.session_key),
+                swig_wallet_address,
+                role_id,
+                lock_id,
+                rent_claimer,
+            )?,
+        ])
+    }
+
     fn create_sub_account_v2_instruction(
         &self,
         swig_account: Pubkey,
@@ -3340,6 +3727,10 @@ impl ClientRole for Secp256r1SessionClientRole {
 
     fn authority_bytes(&self) -> Result<Vec<u8>, SwigError> {
         Ok(self.session_authority.into_bytes().unwrap().to_vec())
+    }
+
+    fn lookup_identity(&self) -> Result<Vec<u8>, SwigError> {
+        Ok(self.session_authority.public_key.to_vec())
     }
 
     fn odometer(&self) -> Result<u32, SwigError> {
@@ -3795,6 +4186,58 @@ where
         Err(SwigError::InterfaceError(
             "ProgramExec does not support SetRentClaimerV1".to_string(),
         ))
+    }
+
+    fn add_authorization_lock_instruction(
+        &self,
+        swig_account: Pubkey,
+        payer: Pubkey,
+        role_id: u32,
+        swig_wallet_address: Pubkey,
+        asset_account: Pubkey,
+        mint: [u8; 32],
+        amount: u64,
+        expiry_slot: u64,
+        _current_slot: Option<u64>,
+    ) -> Result<Vec<Instruction>, SwigError> {
+        let preceding_instruction = (self.preceding_instruction_fn)();
+
+        AddAuthorizationLockV1Instruction::new_with_program_exec(
+            swig_account,
+            payer,
+            preceding_instruction,
+            swig_wallet_address,
+            asset_account,
+            role_id,
+            mint,
+            amount,
+            expiry_slot,
+        )
+        .map_err(|e| SwigError::InterfaceError(e.to_string()))
+    }
+
+    fn remove_authorization_lock_instruction(
+        &self,
+        swig_account: Pubkey,
+        payer: Pubkey,
+        role_id: u32,
+        swig_wallet_address: Pubkey,
+        lock_id: u32,
+        rent_claimer: Option<Pubkey>,
+        _current_slot: Option<u64>,
+    ) -> Result<Vec<Instruction>, SwigError> {
+        let preceding_instruction = (self.preceding_instruction_fn)();
+
+        RemoveAuthorizationLockV1Instruction::new_with_program_exec(
+            swig_account,
+            payer,
+            preceding_instruction,
+            swig_wallet_address,
+            role_id,
+            lock_id,
+            rent_claimer,
+        )
+        .map_err(|e| SwigError::InterfaceError(e.to_string()))
     }
 
     fn authority_type(&self) -> AuthorityType {

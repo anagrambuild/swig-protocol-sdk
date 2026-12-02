@@ -5,6 +5,7 @@ use swig_state::{
         all::All,
         all_but_manage_authority::AllButManageAuthority,
         manage_authority::ManageAuthority,
+        manage_authorization_locks::ManageAuthorizationLocks,
         program::Program,
         program_all::ProgramAll,
         program_curated::ProgramCurated,
@@ -68,6 +69,17 @@ pub enum Permission {
     /// Permission to replace one role's signer without changing its
     /// permissions.
     ReplaceAuthority { role_id: u32 },
+
+    /// Permission to place authorization locks (holds) on wallet assets for at
+    /// most `max_duration_slots`, and to release its own locks. Required for
+    /// every lock, even with `All`. Amounts are capped by the role's own
+    /// spending limits for each asset, or by the wallet balance for roles with
+    /// `All` or `AllButManageAuthority`. A non-root role cannot change its own
+    /// bound. Locks act like card authorization holds: other roles cannot
+    /// spend the reserved funds, while the holder can, and its spending
+    /// captures (lowers) its locks and is charged to its limits at that
+    /// point.
+    ManageAuthorizationLocks { max_duration_slots: u64 },
 
     /// Permission to interact with specific tokens. Can be configured with
     /// either a fixed limit or a recurring limit that resets after a
@@ -143,7 +155,7 @@ pub enum Permission {
         program_id: Pubkey,
         target_account: Pubkey,
         numeric_type: u64,
-        limit: Option<u64>,
+        limit: Option<u128>,
         window: Option<u64>,
         balance_field_start: Option<u64>,
         balance_field_end: Option<u64>,
@@ -211,6 +223,11 @@ impl Permission {
                     actions.push(ClientAction::ReplaceAuthority(ReplaceAuthority::new(
                         role_id,
                     )));
+                },
+                Permission::ManageAuthorizationLocks { max_duration_slots } => {
+                    actions.push(ClientAction::ManageAuthorizationLocks(
+                        ManageAuthorizationLocks::new(max_duration_slots),
+                    ));
                 },
                 Permission::Token {
                     mint,
@@ -332,7 +349,7 @@ impl Permission {
                         scope_type: scope_type as u64,
                         numeric_type: numeric_type as u64,
                         current_amount: 0 as u128,
-                        limit: limit as u128,
+                        limit,
                         window: window as u64,
                         last_reset: 0,
                         balance_field_start: balance_field_start.unwrap_or(0) as u64,
@@ -424,6 +441,15 @@ impl Permission {
         {
             permissions.push(Permission::ReplaceAuthority {
                 role_id: action.role_id,
+            });
+        }
+
+        if let Some(action) =
+            swig_state::role::Role::get_action::<ManageAuthorizationLocks>(role, &[])
+                .map_err(|_| SwigError::InvalidSwigData)?
+        {
+            permissions.push(Permission::ManageAuthorizationLocks {
+                max_duration_slots: action.max_duration_slots,
             });
         }
 
@@ -571,7 +597,7 @@ impl Permission {
                 target_account: Pubkey::new_from_array(action.target_account),
                 numeric_type: action.numeric_type,
                 limit: if action.scope_type > 0 {
-                    Some(action.limit as u64)
+                    Some(action.limit)
                 } else {
                     None
                 },
@@ -679,6 +705,7 @@ impl Permission {
             Permission::All => 7,
             Permission::ManageAuthority => 8,
             Permission::ReplaceAuthority { role_id: _ } => 21,
+            Permission::ManageAuthorizationLocks { .. } => 27,
             Permission::Sol {
                 amount: _,
                 recurring,

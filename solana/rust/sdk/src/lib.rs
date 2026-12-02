@@ -14,10 +14,14 @@ pub use client_role::{
 pub use error::SwigError;
 pub use instruction_builder::SwigInstructionBuilder;
 pub use swig_interface::reservation;
-pub use swig_state::{authority, swig};
+pub use swig_state::{authority, swig, tail::authorization_locks::AuthorizationLock, IntoBytes};
 pub use types::{Permission, RecurringConfig};
 pub use utils::*;
 pub use wallet::SwigWallet;
 
 #[cfg(all(feature = "rust_sdk_test", test))]
 mod tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/session_lookup.rs"]
+mod session_lookup;

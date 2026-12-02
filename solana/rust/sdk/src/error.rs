@@ -65,6 +65,15 @@ pub enum SwigError {
     #[error("Transaction failed: {0}")]
     TransactionFailed(String),
 
+    #[error(
+        "Transaction {signature} confirmed, but refreshing wallet state failed; do not resubmit it"
+    )]
+    ConfirmedTransactionRefreshFailed {
+        signature: solana_sdk::signature::Signature,
+        #[source]
+        source: Box<SwigError>,
+    },
+
     /// Transaction creation failed
     #[error("Transaction creation failed")]
     TransactionCreationFailed,

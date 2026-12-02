@@ -39,8 +39,8 @@ fn from_role_preserves_all_program_scopes() -> anyhow::Result<()> {
         Permission::ProgramScope {
             program_id: custom_program,
             target_account: Pubkey::new_unique(),
-            numeric_type: 2,
-            limit: Some(500),
+            numeric_type: 3,
+            limit: Some(u128::from(u64::MAX) + 500),
             window: Some(150),
             balance_field_start: Some(16),
             balance_field_end: Some(24),

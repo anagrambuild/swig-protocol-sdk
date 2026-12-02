@@ -20,12 +20,14 @@ use solana_sdk::{
     transaction::{Transaction, VersionedTransaction},
 };
 use spl_associated_token_account::{
-    get_associated_token_address, instruction::create_associated_token_account,
+    get_associated_token_address, get_associated_token_address_with_program_id,
+    instruction::create_associated_token_account,
 };
 use spl_token::ID as TOKEN_PROGRAM_ID;
 use swig_state::{
     action::{
-        all::All, manage_authority::ManageAuthority, program_scope::ProgramScope,
+        all::All, manage_authority::ManageAuthority,
+        manage_authorization_locks::ManageAuthorizationLocks, program_scope::ProgramScope,
         sol_destination_limit::SolDestinationLimit, sol_limit::SolLimit,
         sol_recurring_destination_limit::SolRecurringDestinationLimit,
         sol_recurring_limit::SolRecurringLimit, sub_account::SubAccount,
@@ -40,7 +42,10 @@ use swig_state::{
         sub_account_seeds, sub_account_v2_asset_seeds, sub_account_v2_state_seeds, Swig,
         SwigWithRoles,
     },
-    tail::rent_claimer,
+    tail::{
+        authorization_locks::{self, AuthorizationLock},
+        rent_claimer,
+    },
     Transmutable,
 };
 const TOKEN_22_PROGRAM_ID: Pubkey = pubkey!("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
@@ -170,7 +175,7 @@ impl<'c> SwigWallet<'c> {
 
             let mut instruction_builder =
                 SwigInstructionBuilder::new(swig_id, client_role, fee_payer.pubkey(), 0);
-            let current_role = instruction_builder.load_current_role(&swig_data)?;
+            let current_role = instruction_builder.load_current_role(&swig_data, None)?;
 
             Ok(Self {
                 instruction_builder,
@@ -264,7 +269,7 @@ impl<'c> SwigWallet<'c> {
         if account.owner != swig_interface::program_id() || account.executable {
             return Err(SwigError::InvalidSwigData);
         }
-        let current_role = instruction_builder.load_current_role(&account.data)?;
+        let current_role = instruction_builder.load_current_role(&account.data, None)?;
         Ok(Self {
             instruction_builder,
             rpc_client,
@@ -307,15 +312,17 @@ impl<'c> SwigWallet<'c> {
             self.get_current_blockhash()?,
         )?;
 
-        let tx = VersionedTransaction::try_new(
-            VersionedMessage::V0(msg),
-            &[self.fee_payer.insecure_clone()],
-        )?;
+        let tx = self.sign_admin_message(msg)?;
 
-        self.send_and_confirm_transaction(tx)
+        let signature = self.send_and_confirm_transaction(tx)?;
+        self.refresh_after_confirmation(signature)
     }
 
     /// Removes an existing authority from the wallet
+    ///
+    /// Fails with `AuthorizationLockActive` while the role holds an active
+    /// authorization lock. Once its locks are expired or fully captured, the
+    /// removal also deletes its lock records.
     ///
     /// # Arguments
     ///
@@ -356,17 +363,10 @@ impl<'c> SwigWallet<'c> {
                 self.get_current_blockhash()?,
             )?;
 
-            let tx = VersionedTransaction::try_new(
-                VersionedMessage::V0(msg),
-                &[self.fee_payer.insecure_clone()],
-            )?;
+            let tx = self.sign_admin_message(msg)?;
 
-            let tx_result = self.send_and_confirm_transaction(tx);
-            if tx_result.is_ok() {
-                self.refresh_permissions()?;
-                self.instruction_builder.increment_odometer()?;
-            }
-            tx_result
+            let signature = self.send_and_confirm_transaction(tx)?;
+            self.refresh_after_confirmation(signature)
         } else {
             return Err(SwigError::AuthorityNotFound);
         }
@@ -388,9 +388,21 @@ impl<'c> SwigWallet<'c> {
         inner_instructions: Vec<Instruction>,
         alt: Option<&[AddressLookupTableAccount]>,
     ) -> Result<Signature, SwigError> {
-        let sign_ix = self
-            .instruction_builder
-            .sign_v2_instruction(inner_instructions, Some(self.get_current_slot()?))?;
+        let current_slot = self.get_current_slot()?;
+        let sign_ix = if matches!(
+            self.current_role.authority_type,
+            AuthorityType::Secp256k1 | AuthorityType::Secp256r1
+        ) {
+            let data = self.get_swig_account_data()?;
+            self.instruction_builder.sign_v2_instruction_from_state(
+                inner_instructions,
+                current_slot,
+                &data,
+            )?
+        } else {
+            self.instruction_builder
+                .sign_v2_instruction(inner_instructions, Some(current_slot))?
+        };
 
         let alt = if alt.is_some() { alt.unwrap() } else { &[] };
 
@@ -403,12 +415,8 @@ impl<'c> SwigWallet<'c> {
 
         let tx = VersionedTransaction::try_new(VersionedMessage::V0(msg), &self.get_keypairs()?)?;
 
-        let tx_result = self.send_and_confirm_transaction(tx);
-        if tx_result.is_ok() {
-            self.refresh_permissions()?;
-            self.instruction_builder.increment_odometer()?;
-        }
-        tx_result
+        let signature = self.send_and_confirm_transaction(tx)?;
+        self.refresh_after_confirmation(signature)
     }
 
     /// Replaces an existing authority with a new one
@@ -459,12 +467,8 @@ impl<'c> SwigWallet<'c> {
 
         let tx = VersionedTransaction::try_new(VersionedMessage::V0(msg), &self.get_keypairs()?)?;
 
-        let tx_result = self.send_and_confirm_transaction(tx);
-        if tx_result.is_ok() {
-            self.refresh_permissions()?;
-            self.instruction_builder.increment_odometer()?;
-        }
-        tx_result
+        let signature = self.send_and_confirm_transaction(tx)?;
+        self.refresh_after_confirmation(signature)
     }
 
     /// Creates a new sub-account for the Swig wallet
@@ -490,12 +494,8 @@ impl<'c> SwigWallet<'c> {
 
         let tx = VersionedTransaction::try_new(VersionedMessage::V0(msg), &self.get_keypairs()?)?;
 
-        let tx_result = self.send_and_confirm_transaction(tx);
-        if tx_result.is_ok() {
-            self.refresh_permissions()?;
-            self.instruction_builder.increment_odometer()?;
-        }
-        tx_result
+        let signature = self.send_and_confirm_transaction(tx)?;
+        self.refresh_after_confirmation(signature)
     }
 
     /// Signs instructions with a sub-account
@@ -531,12 +531,8 @@ impl<'c> SwigWallet<'c> {
         // We need both the fee payer and the authority to sign
         let tx = VersionedTransaction::try_new(VersionedMessage::V0(msg), &self.get_keypairs()?)?;
 
-        let tx_result = self.send_and_confirm_transaction(tx);
-        if tx_result.is_ok() {
-            self.refresh_permissions()?;
-            self.instruction_builder.increment_odometer()?;
-        }
-        tx_result
+        let signature = self.send_and_confirm_transaction(tx)?;
+        self.refresh_after_confirmation(signature)
     }
 
     /// Withdraws native SOL from a sub-account
@@ -570,12 +566,8 @@ impl<'c> SwigWallet<'c> {
 
         let tx = VersionedTransaction::try_new(VersionedMessage::V0(msg), &self.get_keypairs()?)?;
 
-        let tx_result = self.send_and_confirm_transaction(tx);
-        if tx_result.is_ok() {
-            self.refresh_permissions()?;
-            self.instruction_builder.increment_odometer()?;
-        }
-        tx_result
+        let signature = self.send_and_confirm_transaction(tx)?;
+        self.refresh_after_confirmation(signature)
     }
 
     /// Withdraws tokens from a sub-account
@@ -619,12 +611,8 @@ impl<'c> SwigWallet<'c> {
 
         let tx = VersionedTransaction::try_new(VersionedMessage::V0(msg), &self.get_keypairs()?)?;
 
-        let tx_result = self.send_and_confirm_transaction(tx);
-        if tx_result.is_ok() {
-            self.refresh_permissions()?;
-            self.instruction_builder.increment_odometer()?;
-        }
-        tx_result
+        let signature = self.send_and_confirm_transaction(tx)?;
+        self.refresh_after_confirmation(signature)
     }
 
     /// Toggles a sub-account's enabled state
@@ -662,12 +650,8 @@ impl<'c> SwigWallet<'c> {
 
         let tx = VersionedTransaction::try_new(VersionedMessage::V0(msg), &self.get_keypairs()?)?;
 
-        let tx_result = self.send_and_confirm_transaction(tx);
-        if tx_result.is_ok() {
-            self.refresh_permissions()?;
-            self.instruction_builder.increment_odometer()?;
-        }
-        tx_result
+        let signature = self.send_and_confirm_transaction(tx)?;
+        self.refresh_after_confirmation(signature)
     }
 
     /// Reads the on-chain V2 sub-account counter (the id the next
@@ -711,11 +695,7 @@ impl<'c> SwigWallet<'c> {
         )?;
         let tx = VersionedTransaction::try_new(VersionedMessage::V0(msg), &self.get_keypairs()?)?;
         match self.send_and_confirm_transaction(tx) {
-            Ok(sig) => {
-                self.refresh_permissions()?;
-                self.instruction_builder.increment_odometer()?;
-                Ok((sig, subacc_id))
-            },
+            Ok(signature) => Ok((self.refresh_after_confirmation(signature)?, subacc_id)),
             Err(e) => Err(e),
         }
     }
@@ -739,12 +719,8 @@ impl<'c> SwigWallet<'c> {
             self.get_current_blockhash()?,
         )?;
         let tx = VersionedTransaction::try_new(VersionedMessage::V0(msg), &self.get_keypairs()?)?;
-        let tx_result = self.send_and_confirm_transaction(tx);
-        if tx_result.is_ok() {
-            self.refresh_permissions()?;
-            self.instruction_builder.increment_odometer()?;
-        }
-        tx_result
+        let signature = self.send_and_confirm_transaction(tx)?;
+        self.refresh_after_confirmation(signature)
     }
 
     /// Withdraws SOL from a V2 sub-account to the swig wallet address.
@@ -766,12 +742,8 @@ impl<'c> SwigWallet<'c> {
             self.get_current_blockhash()?,
         )?;
         let tx = VersionedTransaction::try_new(VersionedMessage::V0(msg), &self.get_keypairs()?)?;
-        let tx_result = self.send_and_confirm_transaction(tx);
-        if tx_result.is_ok() {
-            self.refresh_permissions()?;
-            self.instruction_builder.increment_odometer()?;
-        }
-        tx_result
+        let signature = self.send_and_confirm_transaction(tx)?;
+        self.refresh_after_confirmation(signature)
     }
 
     /// Withdraws tokens from a V2 sub-account to a token account owned by the
@@ -802,12 +774,8 @@ impl<'c> SwigWallet<'c> {
             self.get_current_blockhash()?,
         )?;
         let tx = VersionedTransaction::try_new(VersionedMessage::V0(msg), &self.get_keypairs()?)?;
-        let tx_result = self.send_and_confirm_transaction(tx);
-        if tx_result.is_ok() {
-            self.refresh_permissions()?;
-            self.instruction_builder.increment_odometer()?;
-        }
-        tx_result
+        let signature = self.send_and_confirm_transaction(tx)?;
+        self.refresh_after_confirmation(signature)
     }
 
     /// Toggles a V2 sub-account's enabled kill-switch.
@@ -829,12 +797,8 @@ impl<'c> SwigWallet<'c> {
             self.get_current_blockhash()?,
         )?;
         let tx = VersionedTransaction::try_new(VersionedMessage::V0(msg), &self.get_keypairs()?)?;
-        let tx_result = self.send_and_confirm_transaction(tx);
-        if tx_result.is_ok() {
-            self.refresh_permissions()?;
-            self.instruction_builder.increment_odometer()?;
-        }
-        tx_result
+        let signature = self.send_and_confirm_transaction(tx)?;
+        self.refresh_after_confirmation(signature)
     }
 
     /// Returns the V2 sub-account asset PDA for `subacc_id` if its state
@@ -1159,6 +1123,15 @@ impl<'c> SwigWallet<'c> {
                     println!("║ │  ├─ Manage Authority");
                 }
 
+                if let Some(action) = Role::get_action::<ManageAuthorizationLocks>(&role, &[])
+                    .map_err(|_| SwigError::AuthorityNotFound)?
+                {
+                    println!(
+                        "║ │  ├─ Manage Authorization Locks: up to {} slots",
+                        action.max_duration_slots
+                    );
+                }
+
                 // Check Sol Limit
                 if let Some(action) = Role::get_action::<SolLimit>(&role, &[])
                     .map_err(|_| SwigError::AuthorityNotFound)?
@@ -1180,7 +1153,7 @@ impl<'c> SwigWallet<'c> {
                     );
                     println!("║ │  │  ├─ Window: {} slots", action.window);
                     println!(
-                        "║ │  │  ├─ Current Usage: {} SOL",
+                        "║ │  │  ├─ Remaining: {} SOL",
                         action.current_amount as f64 / 1_000_000_000.0
                     );
                     println!("║ │  │  └─ Last Reset: Slot {}", action.last_reset);
@@ -1217,7 +1190,7 @@ impl<'c> SwigWallet<'c> {
                     println!("║ │  │  ├─ Amount: {} tokens", action.limit);
                     println!("║ │  │  ├─ Window: {} slots", action.window);
                     println!("║ │  │  ├─ Last Reset: Slot {}", action.last_reset);
-                    println!("║ │  │  └─ Current Usage: {} tokens", action.current);
+                    println!("║ │  │  └─ Remaining: {} tokens", action.current);
                 }
 
                 // Check Sol Destination Limits
@@ -1259,7 +1232,7 @@ impl<'c> SwigWallet<'c> {
                     println!("║ │  │  ├─ Window: {} slots", action.window);
                     println!("║ │  │  ├─ Last Reset: Slot {}", action.last_reset);
                     println!(
-                        "║ │  │  └─ Current Usage: {} SOL",
+                        "║ │  │  └─ Remaining: {} SOL",
                         action.current_amount as f64 / 1_000_000_000.0
                     );
                 }
@@ -1296,7 +1269,7 @@ impl<'c> SwigWallet<'c> {
                     println!("║ │  │  ├─ Amount: {} tokens", action.recurring_amount);
                     println!("║ │  │  ├─ Window: {} slots", action.window);
                     println!("║ │  │  ├─ Last Reset: Slot {}", action.last_reset);
-                    println!("║ │  │  └─ Current Usage: {} tokens", action.current_amount);
+                    println!("║ │  │  └─ Remaining: {} tokens", action.current_amount);
                 }
 
                 // Check Program Scopes
@@ -1322,15 +1295,18 @@ impl<'c> SwigWallet<'c> {
                     println!(
                         "║ │  │  ├─ Numeric Type: {}",
                         match action.numeric_type {
-                            0 => "U64",
-                            1 => "U128",
-                            2 => "F64",
+                            0 => "U8",
+                            1 => "U32",
+                            2 => "U64",
+                            3 => "U128",
                             _ => "Unknown",
                         }
                     );
                     if action.scope_type > 0 {
-                        println!("║ │  │  ├─ Limit: {} ", action.limit);
-                        println!("║ │  │  ├─ Current Usage: {} ", action.current_amount);
+                        println!("║ │  │  ├─ Limit: {} ", { action.limit });
+                        println!("║ │  │  ├─ Current Usage: {} ", {
+                            action.current_amount
+                        });
                     }
                     if action.scope_type == 2 {
                         println!("║ │  │  ├─ Window: {} slots", action.window);
@@ -1358,6 +1334,40 @@ impl<'c> SwigWallet<'c> {
                 }
 
                 println!("║ │  ");
+            }
+        }
+
+        let locks = self.get_authorization_locks()?;
+        if !locks.is_empty() {
+            let slot = self.get_current_slot()?;
+            println!("╠══════════════════════════════════════════════════════════════════");
+            println!("║ AUTHORIZATION LOCKS");
+            println!("╠══════════════════════════════════════════════════════════════════");
+            for lock in locks {
+                println!("║ Lock ID: {}", lock.lock_id);
+                if lock.is_native_sol() {
+                    println!("║ ├─ Asset: SOL");
+                    println!("║ ├─ Amount: {} SOL", lock.amount as f64 / 1_000_000_000.0);
+                } else {
+                    println!("║ ├─ Mint: {}", Pubkey::new_from_array(lock.mint));
+                    println!(
+                        "║ ├─ Token Account: {}",
+                        Pubkey::new_from_array(lock.asset_account)
+                    );
+                    println!("║ ├─ Amount: {} tokens", lock.amount);
+                }
+                println!("║ ├─ Role ID: {}", lock.role_id);
+                println!(
+                    "║ └─ Expiry: Slot {} ({})",
+                    lock.expiry_slot,
+                    if lock.amount == 0 {
+                        "fully captured"
+                    } else if lock.is_active(slot) {
+                        "active"
+                    } else {
+                        "expired"
+                    }
+                );
             }
         }
 
@@ -1426,19 +1436,10 @@ impl<'c> SwigWallet<'c> {
         #[cfg(all(feature = "rust_sdk_test", test))]
         let swig_data = self.litesvm.get_account(&swig_pubkey).unwrap().data;
 
-        let swig_with_roles =
-            SwigWithRoles::from_bytes(&swig_data).map_err(|e| SwigError::InvalidSwigData)?;
-
         let role_id = self.get_current_role_id()?;
-        let role = swig_with_roles
-            .get_role(role_id)
-            .map_err(|_| SwigError::AuthorityNotFound)?;
-
-        if let Some(role) = role {
-            self.current_role = CurrentRole::from_role(role_id, &role)?;
-        } else {
-            return Err(SwigError::AuthorityNotFound);
-        }
+        self.current_role = self
+            .instruction_builder
+            .load_current_role(&swig_data, Some(role_id))?;
 
         Ok(())
     }
@@ -1550,12 +1551,10 @@ impl<'c> SwigWallet<'c> {
             self.get_current_blockhash()?,
         )?;
 
-        let tx = VersionedTransaction::try_new(
-            VersionedMessage::V0(msg),
-            &[&self.fee_payer.insecure_clone()],
-        )?;
+        let tx = self.sign_admin_message(msg)?;
 
-        self.send_and_confirm_transaction(tx)?;
+        let signature = self.send_and_confirm_transaction(tx)?;
+        self.refresh_after_confirmation(signature)?;
         Ok(())
     }
 
@@ -1581,16 +1580,164 @@ impl<'c> SwigWallet<'c> {
             &[],
             self.get_current_blockhash()?,
         )?;
-        let tx = VersionedTransaction::try_new(
-            VersionedMessage::V0(msg),
-            &[self.fee_payer.insecure_clone()],
-        )?;
+        let tx = self.sign_admin_message(msg)?;
 
-        let tx_result = self.send_and_confirm_transaction(tx);
-        if tx_result.is_ok() {
-            self.instruction_builder.increment_odometer()?;
-        }
-        tx_result
+        let signature = self.send_and_confirm_transaction(tx)?;
+        self.refresh_after_confirmation(signature)
+    }
+
+    /// Reserves `amount` of `asset_account` until `expiry_slot`.
+    ///
+    /// For native SOL pass the swig wallet address and an all-zero mint; for
+    /// tokens pass a token account owned by the swig wallet address and its
+    /// mint. Like a card authorization hold: while the lock is active every
+    /// other role (including `All`) can spend only the account's balance minus
+    /// the locks it does not hold. This role may still spend the reserved
+    /// funds; each SignV2 it signs lowers ("captures") its locks on the account
+    /// by the net outflow, oldest first, and its spend limits are charged then,
+    /// not when locking. Only this role can release the lock early.
+    pub fn add_authorization_lock(
+        &mut self,
+        asset_account: Pubkey,
+        mint: [u8; 32],
+        amount: u64,
+        expiry_slot: u64,
+    ) -> Result<Signature, SwigError> {
+        let current_slot = self.get_current_slot()?;
+        let instructions = self.instruction_builder.add_authorization_lock(
+            asset_account,
+            mint,
+            amount,
+            expiry_slot,
+            Some(current_slot),
+        )?;
+        self.send_authority_instructions(instructions)
+    }
+
+    /// Reserves `amount` lamports of the wallet's SOL balance until
+    /// `expiry_slot`. See [`Self::add_authorization_lock`] for how holds bind
+    /// other roles and are captured by this role's spending.
+    pub fn add_sol_authorization_lock(
+        &mut self,
+        amount: u64,
+        expiry_slot: u64,
+    ) -> Result<Signature, SwigError> {
+        let wallet_address = self.get_swig_wallet_address()?;
+        self.add_authorization_lock(
+            wallet_address,
+            authorization_locks::NATIVE_SOL_MINT,
+            amount,
+            expiry_slot,
+        )
+    }
+
+    /// Reserves `amount` of the wallet's associated token account for `mint`
+    /// until `expiry_slot`. Works for both SPL Token and Token-2022 mints. See
+    /// [`Self::add_authorization_lock`] for how holds bind other roles and are
+    /// captured by this role's spending.
+    pub fn add_token_authorization_lock(
+        &mut self,
+        mint: &Pubkey,
+        amount: u64,
+        expiry_slot: u64,
+    ) -> Result<Signature, SwigError> {
+        let token_program = self.get_account_owner(mint)?;
+        let wallet_address = self.get_swig_wallet_address()?;
+        let token_account =
+            get_associated_token_address_with_program_id(&wallet_address, mint, &token_program);
+        self.add_authorization_lock(token_account, mint.to_bytes(), amount, expiry_slot)
+    }
+
+    /// Releases an authorization lock created by the current role, or prunes
+    /// an expired or fully captured (amount 0) lock.
+    pub fn remove_authorization_lock(&mut self, lock_id: u32) -> Result<Signature, SwigError> {
+        let swig_data = self.get_swig_account_data()?;
+        let parts = Swig::split_parts(&swig_data).map_err(|_| SwigError::InvalidSwigData)?;
+        let rent_claimer = rent_claimer::read_strict(parts.tail)
+            .map_err(|_| SwigError::InvalidSwigData)?
+            .map(|key| Pubkey::new_from_array(*key));
+        let current_slot = self.get_current_slot()?;
+        let instructions = self.instruction_builder.remove_authorization_lock(
+            lock_id,
+            rent_claimer,
+            Some(current_slot),
+        )?;
+        self.send_authority_instructions(instructions)
+    }
+
+    /// Returns every stored authorization lock, including expired ones and
+    /// fully captured ones (amount 0). `amount` is what is still reserved: it
+    /// falls as the creating role spends from the account. Use
+    /// [`AuthorizationLock::is_active`] to filter the locks that still bind.
+    pub fn get_authorization_locks(&self) -> Result<Vec<AuthorizationLock>, SwigError> {
+        let swig_data = self.get_swig_account_data()?;
+        let parts = Swig::split_parts(&swig_data).map_err(|_| SwigError::InvalidSwigData)?;
+        Ok(authorization_locks::read_strict(parts.tail)
+            .map_err(|_| SwigError::InvalidSwigData)?
+            .map(|entry| entry.iter().collect())
+            .unwrap_or_default())
+    }
+
+    /// Returns the authorization locks that still bind at the current slot:
+    /// unexpired and not fully captured (non-zero `amount`).
+    pub fn get_active_authorization_locks(&self) -> Result<Vec<AuthorizationLock>, SwigError> {
+        let slot = self.get_current_slot()?;
+        Ok(self
+            .get_authorization_locks()?
+            .into_iter()
+            .filter(|lock| lock.is_active(slot))
+            .collect())
+    }
+
+    fn get_account_owner(&self, address: &Pubkey) -> Result<Pubkey, SwigError> {
+        #[cfg(not(all(feature = "rust_sdk_test", test)))]
+        let owner = self.rpc_client.get_account(address)?.owner;
+        #[cfg(all(feature = "rust_sdk_test", test))]
+        let owner = self
+            .litesvm
+            .get_account(address)
+            .ok_or_else(|| SwigError::InterfaceError(format!("account {address} not found")))?
+            .owner;
+        Ok(owner)
+    }
+
+    fn get_swig_account_data(&self) -> Result<Vec<u8>, SwigError> {
+        let swig_pubkey = self.get_swig_account()?;
+        #[cfg(not(all(feature = "rust_sdk_test", test)))]
+        let swig_data = self.rpc_client.get_account_data(&swig_pubkey)?;
+        #[cfg(all(feature = "rust_sdk_test", test))]
+        let swig_data = self
+            .litesvm
+            .get_account(&swig_pubkey)
+            .ok_or(SwigError::InvalidSwigData)?
+            .data;
+        Ok(swig_data)
+    }
+
+    fn send_authority_instructions(
+        &mut self,
+        instructions: Vec<Instruction>,
+    ) -> Result<Signature, SwigError> {
+        let msg = v0::Message::try_compile(
+            &self.fee_payer.pubkey(),
+            &instructions,
+            &[],
+            self.get_current_blockhash()?,
+        )?;
+        let keypairs = self.get_keypairs()?;
+        let tx = VersionedTransaction::try_new(VersionedMessage::V0(msg), &keypairs)?;
+        let signature = self.send_and_confirm_transaction(tx)?;
+        self.refresh_after_confirmation(signature)
+    }
+
+    fn refresh_after_confirmation(&mut self, signature: Signature) -> Result<Signature, SwigError> {
+        self.refresh_permissions().map_err(|source| {
+            SwigError::ConfirmedTransactionRefreshFailed {
+                signature,
+                source: Box::new(source),
+            }
+        })?;
+        Ok(signature)
     }
 
     /// Get the sub account if it exists
@@ -1655,12 +1802,35 @@ impl<'c> SwigWallet<'c> {
     ///
     /// Returns a `Result` containing the balance in lamports or a `SwigError`
     pub fn get_balance(&self) -> Result<u64, SwigError> {
-        let swig_pubkey = self.get_swig_account()?;
+        let config = self.get_swig_account()?;
+        let data = self.get_swig_account_data()?;
+        let swig = SwigWithRoles::from_bytes(&data).map_err(|_| SwigError::InvalidSwigData)?;
+        let address = if swig.state.wallet_bump == 0 || swig.state._padding != [0; 3] {
+            config
+        } else {
+            let bump = [swig.state.wallet_bump];
+            let seeds = swig_state::swig::swig_wallet_address_seeds(config.as_ref());
+            Pubkey::create_program_address(
+                &[seeds[0], seeds[1], &bump],
+                &swig_interface::program_id(),
+            )
+            .map_err(|_| SwigError::InvalidSwigData)?
+        };
         #[cfg(not(all(feature = "rust_sdk_test", test)))]
-        let balance = self.rpc_client.get_balance(&swig_pubkey)?;
+        let balance = self.rpc_client.get_balance(&address)?;
         #[cfg(all(feature = "rust_sdk_test", test))]
-        let balance = self.litesvm.get_balance(&swig_pubkey).unwrap();
+        let balance = self.litesvm.get_balance(&address).unwrap_or(0);
         Ok(balance)
+    }
+
+    fn sign_admin_message(&self, msg: v0::Message) -> Result<VersionedTransaction, SwigError> {
+        let required = &msg.account_keys[..usize::from(msg.header.num_required_signatures)];
+        let mut keypairs = self.get_keypairs()?;
+        keypairs.retain(|key| required.contains(&key.pubkey()));
+        Ok(VersionedTransaction::try_new(
+            VersionedMessage::V0(msg),
+            &keypairs,
+        )?)
     }
 
     /// Returns the keypairs for signing transactions
@@ -1914,36 +2084,38 @@ impl<'c> SwigWallet<'c> {
     /// Returns a `Result` containing whether the authority can spend the amount
     /// or a `SwigError`
     pub fn can_spend_sol(&self, amount: u64) -> Result<bool, SwigError> {
-        // If they have all permissions, they can spend any amount
-        if self.has_all_permissions()? {
+        let permissions = self.get_current_permissions()?;
+        if permissions
+            .iter()
+            .any(|p| matches!(p, Permission::All | Permission::AllButManageAuthority))
+        {
             return Ok(true);
         }
-
-        let permissions = self.get_current_permissions()?;
-
+        let mut found = false;
         for permission in permissions {
-            match permission {
-                Permission::Sol {
-                    amount: limit,
-                    recurring,
-                } => {
-                    // Check one-time limit
-                    if amount <= *limit {
-                        return Ok(true);
-                    }
-
-                    // Check recurring limit if it exists
-                    if let Some(recurring_config) = recurring {
-                        if amount <= recurring_config.current_amount {
-                            return Ok(true);
-                        }
-                    }
-                },
-                _ => continue,
+            if let Permission::Sol {
+                amount: ceiling,
+                recurring,
+            } = permission
+            {
+                found = true;
+                let available = match recurring {
+                    None => *ceiling,
+                    Some(config) if config.window == 0 => return Err(SwigError::InvalidSwigData),
+                    Some(config)
+                        if self.get_current_slot()?.saturating_sub(config.last_reset)
+                            > config.window =>
+                    {
+                        *ceiling
+                    },
+                    Some(config) => config.current_amount.min(*ceiling),
+                };
+                if amount > available {
+                    return Ok(false);
+                }
             }
         }
-
-        Ok(false)
+        Ok(found)
     }
 
     /// Gets the total number of roles in the Swig account
@@ -2137,3 +2309,19 @@ mod tests {
     use super::*;
     use crate::tests::wallet::*;
 }
+
+#[cfg(all(feature = "rust_sdk_test", test))]
+#[path = "../tests/unit/counter_refresh.rs"]
+mod counter_refresh;
+
+#[cfg(all(feature = "rust_sdk_test", test))]
+#[path = "../tests/unit/admin_signers.rs"]
+mod admin_signers;
+
+#[cfg(all(feature = "rust_sdk_test", test))]
+#[path = "../tests/unit/sol_preflight.rs"]
+mod sol_preflight;
+
+#[cfg(all(feature = "rust_sdk_test", test))]
+#[path = "../tests/unit/asset_balance.rs"]
+mod asset_balance;
