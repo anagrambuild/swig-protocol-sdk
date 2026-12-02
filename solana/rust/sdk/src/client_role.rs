@@ -6,7 +6,8 @@ use swig_interface::{
     RemoveAuthorizationLockV1Instruction, SetRentClaimerV1Instruction, SignV2Instruction,
     SubAccountSignInstruction, SubAccountSignV2Instruction, ToggleSubAccountInstruction,
     ToggleSubAccountV2Instruction, UpdateAuthorityData, UpdateAuthorityInstruction,
-    WithdrawFromSubAccountInstruction, WithdrawFromSubAccountV2Instruction,
+    ValidateRentClaimerV1Instruction, WithdrawFromSubAccountInstruction,
+    WithdrawFromSubAccountV2Instruction,
 };
 use swig_state::{
     authority::{
@@ -184,6 +185,20 @@ pub trait ClientRole {
         rent_claimer: Pubkey,
         current_slot: Option<u64>,
     ) -> Result<Vec<Instruction>, SwigError>;
+
+    /// Validates one bounded batch without setting the immutable recipient.
+    fn validate_rent_claimer_instruction(
+        &self,
+        _swig_account: Pubkey,
+        _payer: Pubkey,
+        _role_id: u32,
+        _rent_claimer: Pubkey,
+        _current_slot: Option<u64>,
+    ) -> Result<Vec<Instruction>, SwigError> {
+        Err(SwigError::InterfaceError(
+            "Rent-claimer validation is unsupported for this authority".to_string(),
+        ))
+    }
 
     /// Creates an add-authorization-lock instruction reserving `amount` of
     /// `asset_account` (the swig wallet address for native SOL, or a token
@@ -620,6 +635,25 @@ impl ClientRole for Ed25519ClientRole {
     ) -> Result<Vec<Instruction>, SwigError> {
         Ok(vec![
             SetRentClaimerV1Instruction::new_with_ed25519_authority(
+                swig_account,
+                payer,
+                self.authority,
+                role_id,
+                rent_claimer.to_bytes(),
+            )?,
+        ])
+    }
+
+    fn validate_rent_claimer_instruction(
+        &self,
+        swig_account: Pubkey,
+        payer: Pubkey,
+        role_id: u32,
+        rent_claimer: Pubkey,
+        _current_slot: Option<u64>,
+    ) -> Result<Vec<Instruction>, SwigError> {
+        Ok(vec![
+            ValidateRentClaimerV1Instruction::new_with_ed25519_authority(
                 swig_account,
                 payer,
                 self.authority,
@@ -1196,6 +1230,29 @@ impl ClientRole for Secp256k1ClientRole {
                 swig_account,
                 payer,
                 &self.signing_fn,
+                current_slot,
+                new_odometer,
+                role_id,
+                rent_claimer.to_bytes(),
+            )?,
+        ])
+    }
+
+    fn validate_rent_claimer_instruction(
+        &self,
+        swig_account: Pubkey,
+        payer: Pubkey,
+        role_id: u32,
+        rent_claimer: Pubkey,
+        current_slot: Option<u64>,
+    ) -> Result<Vec<Instruction>, SwigError> {
+        let current_slot = current_slot.ok_or(SwigError::CurrentSlotNotSet)?;
+        let new_odometer = self.odometer.wrapping_add(1);
+        Ok(vec![
+            ValidateRentClaimerV1Instruction::new_with_secp256k1_authority(
+                swig_account,
+                payer,
+                &mut &self.signing_fn,
                 current_slot,
                 new_odometer,
                 role_id,
@@ -1831,6 +1888,30 @@ impl ClientRole for Secp256r1ClientRole {
         )?)
     }
 
+    fn validate_rent_claimer_instruction(
+        &self,
+        swig_account: Pubkey,
+        payer: Pubkey,
+        role_id: u32,
+        rent_claimer: Pubkey,
+        current_slot: Option<u64>,
+    ) -> Result<Vec<Instruction>, SwigError> {
+        let current_slot = current_slot.ok_or(SwigError::CurrentSlotNotSet)?;
+        let new_odometer = self.odometer.wrapping_add(1);
+        Ok(
+            ValidateRentClaimerV1Instruction::new_with_secp256r1_authority(
+                swig_account,
+                payer,
+                &mut &self.signing_fn,
+                current_slot,
+                new_odometer,
+                role_id,
+                rent_claimer.to_bytes(),
+                &self.authority,
+            )?,
+        )
+    }
+
     fn add_authorization_lock_instruction(
         &self,
         swig_account: Pubkey,
@@ -2382,6 +2463,26 @@ impl ClientRole for Ed25519SessionClientRole {
         let session_key = Pubkey::new_from_array(self.session_authority.session_key);
         Ok(vec![
             SetRentClaimerV1Instruction::new_with_ed25519_authority(
+                swig_account,
+                payer,
+                session_key,
+                role_id,
+                rent_claimer.to_bytes(),
+            )?,
+        ])
+    }
+
+    fn validate_rent_claimer_instruction(
+        &self,
+        swig_account: Pubkey,
+        payer: Pubkey,
+        role_id: u32,
+        rent_claimer: Pubkey,
+        _current_slot: Option<u64>,
+    ) -> Result<Vec<Instruction>, SwigError> {
+        let session_key = Pubkey::new_from_array(self.session_authority.session_key);
+        Ok(vec![
+            ValidateRentClaimerV1Instruction::new_with_ed25519_authority(
                 swig_account,
                 payer,
                 session_key,
@@ -2948,6 +3049,26 @@ impl ClientRole for Secp256k1SessionClientRole {
         let session_key = Pubkey::new_from_array(self.session_authority.session_key);
         Ok(vec![
             SetRentClaimerV1Instruction::new_with_ed25519_authority(
+                swig_account,
+                payer,
+                session_key,
+                role_id,
+                rent_claimer.to_bytes(),
+            )?,
+        ])
+    }
+
+    fn validate_rent_claimer_instruction(
+        &self,
+        swig_account: Pubkey,
+        payer: Pubkey,
+        role_id: u32,
+        rent_claimer: Pubkey,
+        _current_slot: Option<u64>,
+    ) -> Result<Vec<Instruction>, SwigError> {
+        let session_key = Pubkey::new_from_array(self.session_authority.session_key);
+        Ok(vec![
+            ValidateRentClaimerV1Instruction::new_with_ed25519_authority(
                 swig_account,
                 payer,
                 session_key,
@@ -3524,6 +3645,26 @@ impl ClientRole for Secp256r1SessionClientRole {
         let session_key = Pubkey::new_from_array(self.session_authority.session_key);
         Ok(vec![
             SetRentClaimerV1Instruction::new_with_ed25519_authority(
+                swig_account,
+                payer,
+                session_key,
+                role_id,
+                rent_claimer.to_bytes(),
+            )?,
+        ])
+    }
+
+    fn validate_rent_claimer_instruction(
+        &self,
+        swig_account: Pubkey,
+        payer: Pubkey,
+        role_id: u32,
+        rent_claimer: Pubkey,
+        _current_slot: Option<u64>,
+    ) -> Result<Vec<Instruction>, SwigError> {
+        let session_key = Pubkey::new_from_array(self.session_authority.session_key);
+        Ok(vec![
+            ValidateRentClaimerV1Instruction::new_with_ed25519_authority(
                 swig_account,
                 payer,
                 session_key,
@@ -4185,6 +4326,19 @@ where
     ) -> Result<Vec<Instruction>, SwigError> {
         Err(SwigError::InterfaceError(
             "ProgramExec does not support SetRentClaimerV1".to_string(),
+        ))
+    }
+
+    fn validate_rent_claimer_instruction(
+        &self,
+        _swig_account: Pubkey,
+        _payer: Pubkey,
+        _role_id: u32,
+        _rent_claimer: Pubkey,
+        _current_slot: Option<u64>,
+    ) -> Result<Vec<Instruction>, SwigError> {
+        Err(SwigError::InterfaceError(
+            "ProgramExec does not support ValidateRentClaimerV1".to_string(),
         ))
     }
 
