@@ -56,7 +56,10 @@ export async function pqSigningDigest(params: {
     u64Le(params.currentSlot),
     params.extra ?? new Uint8Array(0),
   ]);
-  const digest = await crypto.subtle.digest('SHA-256', preimage as BufferSource);
+  const digest = await crypto.subtle.digest(
+    'SHA-256',
+    preimage as BufferSource,
+  );
   return new Uint8Array(digest);
 }
 
@@ -88,7 +91,11 @@ export async function buildFalcon512AuthorityPayload(params: {
   }
   const paddedSig = new Uint8Array(FALCON512_SIG_MAX_LEN);
   paddedSig.set(sig, 0);
-  return concatBytes([u64Le(params.currentSlot), u32Le(params.counter), paddedSig]);
+  return concatBytes([
+    u64Le(params.currentSlot),
+    u32Le(params.counter),
+    paddedSig,
+  ]);
 }
 
 /**

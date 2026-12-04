@@ -84,7 +84,10 @@ export function getCreateFalcon512SessionEncoder(): Encoder<PqCreateSessionAutho
 
 export function getFalcon512SessionDecoder(): Decoder<Falcon512SessionAuthorityData> {
   return getStructDecoder([
-    ['preparedPubkey', fixDecoderSize(getBytesDecoder(), FALCON512_PREPARED_PUBKEY_LEN)],
+    [
+      'preparedPubkey',
+      fixDecoderSize(getBytesDecoder(), FALCON512_PREPARED_PUBKEY_LEN),
+    ],
     ['signatureOdometer', getU32Decoder()],
     ['_padding', fixDecoderSize(getBytesDecoder(), 4)],
     ['sessionKey', fixDecoderSize(getBytesDecoder(), 32)],
