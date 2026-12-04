@@ -56,7 +56,7 @@ export async function pqSigningDigest(params: {
     u64Le(params.currentSlot),
     params.extra ?? new Uint8Array(0),
   ]);
-  const digest = await crypto.subtle.digest('SHA-256', preimage);
+  const digest = await crypto.subtle.digest('SHA-256', preimage as BufferSource);
   return new Uint8Array(digest);
 }
 
