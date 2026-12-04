@@ -59,6 +59,46 @@ export enum AuthorityType {
    * A session-based program execution authority with expiration.
    */
   ProgramExecSession,
+
+  /**
+   * Post-quantum Falcon-512 authority (1,024-byte prepared NTT pubkey on-chain).
+   */
+  Falcon512,
+
+  /**
+   * Session-based post-quantum Falcon-512 authority.
+   */
+  Falcon512Session,
+
+  /**
+   * Post-quantum Winternitz (DKKW25 WOTS) authority with rotate-on-sign.
+   */
+  Winternitz,
+
+  /**
+   * Session-based post-quantum Winternitz authority.
+   */
+  WinternitzSession,
+
+  /**
+   * Post-quantum XMSS (256-leaf) authority with on-chain used-leaf bitmap.
+   */
+  Xmss,
+
+  /**
+   * Session-based post-quantum XMSS authority.
+   */
+  XmssSession,
+
+  /**
+   * Post-quantum ML-DSA-44 (FIPS 204) authority (1,312-byte compact pubkey).
+   */
+  MlDsa44,
+
+  /**
+   * Session-based post-quantum ML-DSA-44 authority.
+   */
+  MlDsa44Session,
 }
 
 /**

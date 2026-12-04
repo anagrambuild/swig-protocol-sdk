@@ -7,6 +7,7 @@ export * from './ed25519Session';
 export * from './manageAuthorizationLocks';
 export * from './permissions';
 export * from './position';
+export * from './pqSession';
 export * from './programCurated';
 export * from './programExecSession';
 export * from './programLimit';
