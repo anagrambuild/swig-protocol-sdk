@@ -6,6 +6,7 @@ export * from './compactInstruction';
 export * from './ed25519Session';
 export * from './falcon512Session';
 export * from './manageAuthorizationLocks';
+export * from './mldsa44Session';
 export * from './permissions';
 export * from './position';
 export * from './programCurated';
