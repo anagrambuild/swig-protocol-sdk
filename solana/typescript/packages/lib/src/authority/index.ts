@@ -1,6 +1,7 @@
 export * from './abstract';
 export * from './createAuthority';
 export * from './ed25519';
+export * from './falcon512';
 export * from './getAuthority';
 export * from './info';
 export * from './instructions';
@@ -10,3 +11,5 @@ export * from './programexec';
 export * from './secp256k1';
 export * from './secp256r1';
 export * from './updateAuthorityAction';
+export * from './winternitz';
+export * from './xmss';
