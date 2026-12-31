@@ -89,16 +89,6 @@ export enum AuthorityType {
    * Session-based post-quantum XMSS authority.
    */
   XmssSession,
-
-  /**
-   * Post-quantum ML-DSA-44 (FIPS 204) authority (1,312-byte compact pubkey).
-   */
-  MlDsa44,
-
-  /**
-   * Session-based post-quantum ML-DSA-44 authority.
-   */
-  MlDsa44Session,
 }
 
 /**
