@@ -1,5 +1,11 @@
 # @swig-wallet/coder
 
+## 3.1.0
+
+### Minor Changes
+
+- Add authority identifiers, session codecs and constants for Falcon-512, Winternitz and XMSS. These authority types require a compatible Swig program deployment. [#31](https://github.com/anagrambuild/swig-protocol-sdk/pull/31)
+
 ## 3.0.0
 
 ### Major Changes

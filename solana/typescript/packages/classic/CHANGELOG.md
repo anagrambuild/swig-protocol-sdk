@@ -1,5 +1,18 @@
 # @swig-wallet/classic
 
+## 3.1.0
+
+### Minor Changes
+
+- Add signing digest and authority payload helpers for Falcon-512, Winternitz and XMSS. These helpers require a Swig program deployment that supports the corresponding authority type. [#31](https://github.com/anagrambuild/swig-protocol-sdk/pull/31)
+
+### Patch Changes
+
+- Fix authority removal with a direct WebAuthn passkey. The SDK preserves the arguments the user signed and appends the full WebAuthn proof without prompting a second time. [#34](https://github.com/anagrambuild/swig-protocol-sdk/pull/34)
+- Updated dependencies
+  - @swig-wallet/lib@3.1.0
+  - @swig-wallet/coder@3.1.0
+
 ## 3.0.0
 
 ### Major Changes
