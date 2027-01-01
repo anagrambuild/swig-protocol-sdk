@@ -1,5 +1,5 @@
 import { keccak_256 } from '@noble/hashes/sha3';
-import { getArrayEncoder, getU8Encoder } from '@solana/kit';
+import { getArrayEncoder, getU8Encoder, mergeBytes } from '@solana/kit';
 import {
   getAccountsPayloadEncoder,
   getAddAuthorityV1AuthorityPayloadEncoder,
@@ -18,8 +18,6 @@ import {
   getUpdateAuthorityV1AuthorityPayloadEncoder,
 } from '@swig-wallet/coder';
 import {
-  SwigInstructionV1,
-  SwigInstructionV2,
   compactInstructions,
   getAddAuthorityV1BaseAccountMetasWithSystemProgram,
   getAddAuthorizationLockV1BaseAccountMetas,
@@ -39,8 +37,16 @@ import {
   getSubAccountWithdrawV1TokenAccountMetas,
   getTransferAssetsV1BaseAccountMetasWithSystemProgram,
   getUpdateAuthorityV1BaseAccountMetasWithSystemProgram,
+  SwigInstructionV1,
+  SwigInstructionV2,
 } from '../../instructions';
-import { SolAccountMeta, SolInstruction, SolPublicKey } from '../../solana';
+import {
+  SolAccountMeta,
+  SolInstruction,
+  SolPublicKey,
+  swigInstruction,
+  SwigInstructionContext,
+} from '../../solana';
 import type { AuthorityInstruction, SigningFn } from './interface';
 
 // For secp256r1, authority payload is 17 bytes: 8 (slot) + 4 (counter) + 1 (instruction index) + 4 (padding)
@@ -113,10 +119,10 @@ export const Secp256r1Instruction: AuthorityInstruction = {
       SECP256R1_AUTHORITY_PAYLOAD_SIZE,
     );
 
-    const message = authorityPayloadCodec.encode(data);
+    const signedArgs = Uint8Array.from(authorityPayloadCodec.encode(data));
 
     const { authorityPayload, sigVerifyIx } = await prepareSecp256r1Payload(
-      Uint8Array.from(message),
+      signedArgs,
       removeIxAccountMetas,
       new Uint8Array(data.authorityData),
       {
@@ -126,14 +132,15 @@ export const Secp256r1Instruction: AuthorityInstruction = {
       },
     );
 
-    return SwigInstructionV1.removeAuthority(
-      removeIxAccountMetas,
-      {
-        ...data,
-        authorityPayload,
-      },
-      { preInstructions: [sigVerifyIx], postInstructions: [] },
-    );
+    // WebAuthn adds data after signing. The program hashes the original args
+    // and reads the entire trailing proof, including the optional WebAuthn data.
+    return new SwigInstructionContext({
+      swigInstruction: swigInstruction(
+        removeIxAccountMetas,
+        mergeBytes([signedArgs, authorityPayload]),
+      ),
+      preInstructions: [sigVerifyIx],
+    });
   },
 
   async updateAuthorityV1Instruction(accounts, data, options) {

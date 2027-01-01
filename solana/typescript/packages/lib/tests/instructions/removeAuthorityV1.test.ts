@@ -7,6 +7,8 @@
  * - Secp256r1 authority (as acting authority)
  */
 
+import { p256 } from '@noble/curves/nist';
+import { sha256 } from '@noble/hashes/sha2';
 import {
   Actions,
   createEd25519AuthorityInfo,
@@ -14,6 +16,7 @@ import {
   getAddAuthorityInstructionContext,
   getCreateSwigInstructionContext,
   getRemoveAuthorityInstructionContext,
+  getSecp256r1WebAuthnSigningFn,
 } from '../../src';
 import {
   fetchSwig,
@@ -28,8 +31,11 @@ import {
 } from '../fixtures/authorities';
 import {
   createTestProgramPreInstruction,
+  getInstructionsFromContext,
   randomBytes,
+  sendSVMTransaction,
   sendSwigSVMTransaction,
+  toPublicKey,
 } from '../helpers';
 
 const SOL = 1_000_000_000n;
@@ -386,6 +392,104 @@ describe('RemoveAuthorityV1 Instruction', () => {
   // ============================================================================
 
   describe('Secp256r1 root removing authorities', () => {
+    test('removes an Ed25519 authority with one WebAuthn assertion', async () => {
+      const svm = getSvm();
+      const [payer, delegate] = getFundedKeys(svm, 2);
+      const root = createTestSecp256r1Authority();
+      const id = randomBytes(32);
+      const [address] = await findSwigPdaRaw(id);
+      const create = await getCreateSwigInstructionContext({
+        id,
+        payer: payer.publicKey,
+        authorityInfo: root.authorityInfo,
+        actions: Actions.set().all().get(),
+      });
+      sendSwigSVMTransaction(svm, create, payer);
+
+      const swig = fetchSwig(svm, address);
+      const rootId = swig.roles[0].id;
+      const options = {
+        payer: payer.publicKey,
+        currentSlot: svm.getClock().slot,
+      };
+      if (!root.signingFn) throw new Error('Missing P-256 signer');
+      const add = await getAddAuthorityInstructionContext(
+        swig,
+        rootId,
+        createEd25519AuthorityInfo(delegate.publicKey),
+        Actions.set().solLimit({ amount: SOL }).get(),
+        { ...options, signingFn: root.signingFn },
+      );
+      sendSwigSVMTransaction(svm, add, payer);
+      await swig.refetch();
+      const [target] = swig.findRolesByEd25519SignerPk(delegate.publicKey);
+
+      let prompts = 0;
+      const credentials = Object.getOwnPropertyDescriptor(
+        navigator,
+        'credentials',
+      );
+      Object.defineProperty(navigator, 'credentials', {
+        configurable: true,
+        value: {
+          async get({ publicKey }: { publicKey: { challenge: Uint8Array } }) {
+            prompts++;
+            const clientDataJSON = Buffer.from(
+              JSON.stringify({
+                type: 'webauthn.get',
+                challenge: Buffer.from(publicKey.challenge).toString(
+                  'base64url',
+                ),
+                origin: 'https://example.org',
+                crossOrigin: false,
+              }),
+            );
+            const authenticatorData = Buffer.concat([
+              sha256(Buffer.from('example.org')),
+              Buffer.from([5, 0, 0, 0, 1]),
+            ]);
+            const message = Buffer.concat([
+              authenticatorData,
+              sha256(clientDataJSON),
+            ]);
+            const signature = p256
+              .sign(sha256(message), root.privateKey)
+              .toBytes('der');
+            return {
+              response: { clientDataJSON, authenticatorData, signature },
+            };
+          },
+        },
+      });
+      const remove = await getRemoveAuthorityInstructionContext(
+        swig,
+        rootId,
+        target.id,
+        { ...options, signingFn: getSecp256r1WebAuthnSigningFn({}) },
+      ).finally(() => {
+        if (credentials)
+          Object.defineProperty(navigator, 'credentials', credentials);
+        else Reflect.deleteProperty(navigator, 'credentials');
+      });
+      expect(prompts).toBe(1);
+
+      // Reproduce the old header rewrite on a copy of the signed instruction.
+      const changed = getInstructionsFromContext(remove);
+      const data = changed[1].data;
+      expect(data.readUInt16LE(2)).toBe(17);
+      expect(data.length).toBeGreaterThan(16 + 17);
+      const before = svm.getAccount(toPublicKey(address));
+      data.writeUInt16LE(data.length - 16, 2);
+      expect(() => sendSVMTransaction(svm, changed, payer)).toThrow(
+        'InstructionErrorCustom { code: 3026 }',
+      );
+      expect(svm.getAccount(toPublicKey(address))).toEqual(before);
+      sendSwigSVMTransaction(svm, remove, payer);
+      expect(fetchSwig(svm, address).roles.map((role) => role.id)).toEqual([
+        rootId,
+      ]);
+    });
+
     test('removes Ed25519 authority', async () => {
       const svm = getSvm();
       const [payer, toRemove] = getFundedKeys(svm, 2);
